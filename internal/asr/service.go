@@ -27,6 +27,10 @@ type TranscriptionChunk struct {
 	Error     error
 }
 
+// QueueCapacity is the number of waiting jobs, excluding the running job.
+// A stopped recorder can wait for room instead of evicting queued audio.
+const QueueCapacity = 3
+
 // ASRService handles speech recognition through a pluggable provider.
 // It keeps the queue/worker behavior stable for the session orchestrator.
 type ASRService struct {
@@ -64,7 +68,7 @@ func newService(config ASRConfig, provider Provider) *ASRService {
 	s := &ASRService{
 		config:   config,
 		provider: provider,
-		jobs:     make([]AudioWindow, 0, 3),
+		jobs:     make([]AudioWindow, 0, QueueCapacity),
 		results:  make(chan TranscriptionChunk, 10),
 		ctx:      serviceCtx,
 		cancel:   cancel,

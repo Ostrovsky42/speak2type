@@ -3,6 +3,8 @@ package session
 import (
 	"slices"
 	"time"
+
+	"github.com/Ostrovsky42/speak2type/internal/asr"
 )
 
 func (o *Orchestrator) resetCaptureLocked() {
@@ -19,6 +21,27 @@ func (o *Orchestrator) resetCaptureLocked() {
 	duration := max(500*time.Millisecond, o.profile.VAD.MinSpeechDuration)
 	samples := int(duration * time.Duration(o.conf.SampleRate) / time.Second)
 	o.preRollLimit = (samples + o.conf.ChunkSize - 1) / o.conf.ChunkSize
+}
+
+// Once the device has stopped its bounded tail is immutable. Pace submission
+// by completions from both downstream queues. Reserve enough room for the
+// current frame to end a phrase and for every in-flight job to produce text.
+// No goroutine blocks waiting for capacity while holding the session lock.
+func (o *Orchestrator) drainLocked() {
+	for len(o.outstanding) < asr.QueueCapacity && o.pendingInput+len(o.outstanding) < maxPendingInput {
+		if len(o.tail) < o.conf.ChunkSize {
+			o.appendCaptureTailLocked(o.tail)
+			o.tail = nil
+			o.draining = false
+			o.flushAudioLocked()
+			if !o.submittedAudio {
+				o.flushSessionAudioFallbackLocked()
+			}
+			return
+		}
+		o.processFrameLocked(o.tail[:o.conf.ChunkSize])
+		o.tail = o.tail[o.conf.ChunkSize:]
+	}
 }
 
 // The same code handles live capture, catching up after a stall and the tail

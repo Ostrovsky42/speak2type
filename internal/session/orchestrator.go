@@ -111,6 +111,8 @@ type Orchestrator struct {
 	isSpeaking         bool
 	submittedAudio     bool
 	fallbackTruncated  bool
+	draining           bool
+	tail               []float32
 
 	sessionID             uint64
 	windowCount           uint64
@@ -352,18 +354,8 @@ func (o *Orchestrator) stopSessionLocked() {
 	if lost := o.deps.Audio.OverwrittenSamples(); lost > 0 {
 		o.failLocked("audio_overflow", fmt.Sprintf("capture lost %d samples", lost), "repeat missing speech")
 	}
-	// A burst and a paced recording must produce the same windows. Only
-	// the last incomplete frame bypasses the fixed-size detector.
-	tail := o.deps.Audio.Drain()
-	for len(tail) >= o.conf.ChunkSize {
-		o.processFrameLocked(tail[:o.conf.ChunkSize])
-		tail = tail[o.conf.ChunkSize:]
-	}
-	o.appendCaptureTailLocked(tail)
-	o.flushAudioLocked()
-	if !o.submittedAudio {
-		o.flushSessionAudioFallbackLocked()
-	}
+	o.tail = o.deps.Audio.Drain()
+	o.draining = true
 	o.finishLocked()
 }
 

@@ -128,6 +128,13 @@ func (p *pipeline) begin(t *testing.T) {
 	}
 }
 
+// Fake time alone does not synchronize the producer with ticker reads.
+func (p *pipeline) feed(pcm []float32) {
+	p.mu.Lock()
+	p.mic.pcm = append(p.mic.pcm, pcm...)
+	p.mu.Unlock()
+}
+
 func (p *pipeline) blockPaste() func() {
 	ch := make(chan struct{})
 	p.editor.hold = ch
@@ -152,7 +159,7 @@ func TestPipelineOneHundredSessions(t *testing.T) {
 		// Do not read the console channel. Its finite buffer will fill.
 		for n := uint64(1); n <= 100; n++ {
 			p.begin(t)
-			p.mic.pcm = phrase()
+			p.feed(phrase())
 			if n%2 == 0 {
 				time.Sleep(time.Second)
 				synctest.Wait()
@@ -213,7 +220,7 @@ func TestBlockedPasteDoesNotBlockCaptureOrAllowRestart(t *testing.T) {
 		p.begin(t)
 		for n := 1; n <= 3; n++ {
 			synctest.Wait()
-			p.mic.pcm = phrase()
+			p.feed(phrase())
 			time.Sleep(time.Second)
 			synctest.Wait()
 			state := p.GetIPCState()
@@ -245,7 +252,7 @@ func TestStaleAndRepeatedResultsCannotConsumePendingWindows(t *testing.T) {
 		p.asr.manual = true
 		for id := uint64(1); id <= 2; id++ {
 			p.begin(t)
-			p.mic.pcm = append(phrase(), phrase()...)
+			p.feed(append(phrase(), phrase()...))
 			p.StopSession()
 			for _, old := range []uint64{id - 1, id + 1} {
 				p.asr.results <- asr.TranscriptionChunk{SessionID: old, WindowID: 1, Text: "wrong session"}
@@ -287,8 +294,10 @@ func TestTranscriptionInjectionFlow(t *testing.T) {
 				p := newPipeline()
 				defer p.Stop()
 				p.begin(t)
-				p.mic.pcm = phrase()
+				p.feed(phrase())
+				p.mu.Lock()
 				tc.prepare(p)
+				p.mu.Unlock()
 				p.StopSession()
 				switch tc.code {
 				case "asr_results_closed":
@@ -323,7 +332,11 @@ func TestInputQueueOverloadAndShutdown(t *testing.T) {
 				n = 3
 			}
 			for range n {
-				p.mic.pcm = append(p.mic.pcm, phrase()...)
+				// Overload while the microphone is still live. Stopped
+				// recordings instead wait for both queues to make room.
+				p.feed(phrase())
+				time.Sleep(time.Second)
+				synctest.Wait()
 			}
 			p.StopSession()
 			synctest.Wait()
@@ -358,13 +371,13 @@ func TestLivePasteFailureSuspendsFurtherInput(t *testing.T) {
 		defer p.Stop()
 		p.editor.failAt = 1
 		p.begin(t)
-		p.mic.pcm = phrase()
+		p.feed(phrase())
 		time.Sleep(time.Second)
 		synctest.Wait()
 		if s := p.GetIPCState(); s.State != "listening" || s.LastError != "inject_failed" {
 			t.Fatalf("missing live failure: %+v", s)
 		}
-		p.mic.pcm = phrase()
+		p.feed(phrase())
 		p.StopSession()
 		synctest.Wait()
 		if s := p.GetIPCState(); s.FailedWindows != 2 || s.State != "idle" ||
@@ -372,7 +385,7 @@ func TestLivePasteFailureSuspendsFurtherInput(t *testing.T) {
 			t.Fatalf("unexpected retry or false success: %+v", s)
 		}
 		p.begin(t)
-		p.mic.pcm = phrase()
+		p.feed(phrase())
 		p.StopSession()
 		synctest.Wait()
 		if len(p.editor.texts) != 2 || p.bus.Snapshot().State != event.StateDone {
@@ -396,4 +409,54 @@ func TestProfileRoundTripRestoresStartupThresholds(t *testing.T) {
 	if err := o.SetProfile("invalid"); err == nil || gate.Config() != cfg {
 		t.Fatal("accepted an invalid profile")
 	}
+}
+
+func TestStopDrainsBurstWithoutEvictions(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newPipeline()
+		defer p.Stop()
+		p.asr.manual = true
+		release := p.blockPaste()
+		p.begin(t)
+		const count = maxPendingInput + 2
+		for range count {
+			p.feed(phrase())
+		}
+		p.StopSession()
+		synctest.Wait()
+		if got := len(p.asr.windows); got != asr.QueueCapacity {
+			t.Fatalf("blocked recognizer received %d windows at stop", got)
+		}
+		for id := 1; id <= count; id++ {
+			if len(p.asr.windows) < id {
+				t.Fatalf("tail stopped advancing before window %d", id)
+			}
+			p.asr.results <- asr.TranscriptionChunk{
+				SessionID: 1, WindowID: uint64(id), Text: fmt.Sprintf("word%d", id),
+			}
+			synctest.Wait()
+			state := p.GetIPCState()
+			if state.PendingASR > asr.QueueCapacity || state.PendingASR+state.PendingInput > maxPendingInput {
+				t.Fatalf("burst exceeded capacity: %+v", state)
+			}
+			if id == maxPendingInput {
+				if state.PendingInput != maxPendingInput || state.State != "processing" ||
+					len(p.asr.windows) != maxPendingInput {
+					t.Fatalf("tail ignored stalled editor: %+v", state)
+				}
+				release()
+				synctest.Wait()
+			}
+		}
+		s := p.GetIPCState()
+		if s.State != "idle" || s.FinishedWindows != count || s.FailedWindows != 0 ||
+			s.LastError != "" || len(p.editor.texts) != count {
+			t.Fatalf("lost or duplicated window after stop: %+v", s)
+		}
+		for i, text := range p.editor.texts {
+			if text != fmt.Sprintf("word%d ", i+1) {
+				t.Fatalf("paste %d out of order: %q", i, text)
+			}
+		}
+	})
 }

@@ -82,6 +82,8 @@ func (o *Orchestrator) abortLocked(code, message string) {
 		_ = o.deps.Audio.Stop()
 		o.setStateLocked(StateProcessing)
 	}
+	o.tail = nil
+	o.draining = false
 	o.failLocked(code, message, "start a new recording after restarting the daemon")
 	for _, id := range o.outstanding {
 		o.windowFinishedLocked(id, "cancelled", true)
@@ -109,7 +111,13 @@ func (o *Orchestrator) failLocked(code, message, hint string) {
 }
 
 func (o *Orchestrator) finishLocked() {
-	if o.state != StateProcessing || len(o.outstanding) != 0 {
+	if o.state != StateProcessing {
+		return
+	}
+	if o.draining {
+		o.drainLocked()
+	}
+	if o.draining || len(o.outstanding) != 0 {
 		return
 	}
 	if !o.transcriptionFinished {
