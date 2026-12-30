@@ -22,3 +22,11 @@ The default build includes TinyASR. The optional `WITH_WHISPER=1` build adds whi
 | `third_party/lib/libonnxruntime.dylib` (macOS x86_64) | `https://github.com/microsoft/onnxruntime/releases/download/v1.20.0/onnxruntime-osx-x86_64-1.20.0.tgz` | `1.20.0` | dylib: `542ffd4568821088ff3e42a3aa19c37dbbd73b522bfe58505520de332e581b4d`; archive: `d28e603b47b74050f2c30a7069bf3fb371cfba7205d7771f22cabc7b02953757` |
 | `third_party/lib/libonnxruntime.dylib` (macOS arm64) | `https://github.com/microsoft/onnxruntime/releases/download/v1.20.0/onnxruntime-osx-arm64-1.20.0.tgz` | `1.20.0` | dylib: `d8be733cb8dd097cfe2b21e069a7462b5ff561625141d9c4b98d866f15bfb852`; archive: `2bcfaafa9ff0a3a94f78e3af2f135ffde5bb2d79b08e83a50dbc450b0d20ddae` |
 | `third_party/whisper.cpp` (optional) | `https://github.com/ggerganov/whisper.cpp.git` | `19ceec8eac980403b714d603e5ca31653cd42a3f` | Git commit pin |
+
+## Smoke tests
+
+`make test-speech` downloads three checksum-pinned PCM recordings to the ignored `testdata/tinyasr/` directory. CI tests the native service with explicit language and `auto` for each file. The test checks two words per clip. It does not estimate corpus word error rate, microphone latency or clipboard latency.
+
+- English uses the [whisper.cpp JFK sample](https://github.com/ggml-org/whisper.cpp/blob/19ceec8eac980403b714d603e5ca31653cd42a3f/samples/jfk.wav).
+- Russian uses the [DeepSpeech smoke sample and transcript](https://github.com/mozilla/DeepSpeech/tree/6913ae817bc09159c64def7f130708682c197ba3/data/smoke_test/russian_sample_data).
+- Ukrainian uses [Common Voice 10 clip 2023 via GMST](https://github.com/ShkarupyloMaksym/GMST/blob/0a5ff5906797f2b12182376ea5f8695c3e2c6066/tests/fixtures/README.md) (CC0).

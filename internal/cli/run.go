@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"os/signal"
 	"strings"
 	"sync"
@@ -66,26 +65,11 @@ func RunSession(args []string) int {
 	}
 
 	if *daemon && os.Getenv("SPEAK2TYPE_DAEMON") != "1" {
-		fmt.Println("🚀 Spawning Speak2Type in background...")
-		logPath := GetLogPath()
-
-		cmd := exec.Command(os.Args[0], os.Args[1:]...)
-		cmd.Env = os.Environ()
-		cmd.Env = append(cmd.Env, "SPEAK2TYPE_DAEMON=1")
-
-		logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
-		if err == nil {
-			cmd.Stdout = logFile
-			cmd.Stderr = logFile
-		}
-
-		if err := cmd.Start(); err != nil {
-			fmt.Printf("❌ Failed to spawn daemon: %v\n", err)
+		if err := StartDaemonIfNeededWithArgs(args); err != nil {
+			fmt.Printf("❌ Failed to start daemon: %v\n", err)
 			return 1
 		}
-		fmt.Printf("✅ Daemon started with PID %d.\n", cmd.Process.Pid)
-		fmt.Printf("📝 Logs: %s\n", logPath)
-		fmt.Println("💡 Use './speak2type stop' to terminate.")
+		fmt.Printf("✅ Daemon ready. Logs: %s\n", GetLogPath())
 		return 0
 	}
 

@@ -21,7 +21,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake pkg-config libasound2-dev portaudio19-dev libx11-dev libxtst-dev libpng-dev xclip
+          sudo apt-get install -y build-essential cmake pkg-config libasound2-dev portaudio19-dev libx11-dev libx11-xcb-dev libxtst-dev libpng-dev xclip libayatana-appindicator3-dev libxkbcommon-x11-dev
 
       - name: Install Go analysis tools
         run: |
@@ -36,6 +36,13 @@ jobs:
 
       - name: Test
         run: make test BUILD_TAGS=nohook
+
+      - name: Build Linux tray with hooks
+        run: make build BUILD_TAGS=tray
+
+      - name: Test tray and concurrent state changes
+        run: |
+          go test -race -tags "nohook,tinyasr,no_whisper,tray" ./internal/cli/tray ./internal/ipc ./internal/asr ./internal/session ./internal/merger ./pkg/config
 
       - name: Vet
         run: make vet BUILD_TAGS=nohook

@@ -139,18 +139,20 @@ endif
 # Ordinary local unit tests stay offline after make deps.
 .PHONY: test-speech speech-fixture
 speech-fixture:
-	@mkdir -p testdata
-	curl -fsSL --retry 3 "https://raw.githubusercontent.com/ggml-org/whisper.cpp/19ceec8eac980403b714d603e5ca31653cd42a3f/samples/jfk.wav" -o testdata/jfk.wav
-	@echo "59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e  testdata/jfk.wav" | shasum -a 256 -c -
-	curl -fsSL --retry 3 "https://raw.githubusercontent.com/mozilla/DeepSpeech/6913ae817bc09159c64def7f130708682c197ba3/data/smoke_test/russian_sample_data/ru.wav" -o testdata/ru.wav
-	@echo "9169f0202f4e34c5e9d0bdcc1105c99300519adcfc59c542393f1049c235b1f8  testdata/ru.wav" | shasum -a 256 -c -
+	@mkdir -p testdata/tinyasr
+	curl -fsSL --retry 3 "https://raw.githubusercontent.com/ggml-org/whisper.cpp/19ceec8eac980403b714d603e5ca31653cd42a3f/samples/jfk.wav" -o testdata/tinyasr/jfk.wav
+	@echo "59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e  testdata/tinyasr/jfk.wav" | shasum -a 256 -c -
+	curl -fsSL --retry 3 "https://raw.githubusercontent.com/mozilla/DeepSpeech/6913ae817bc09159c64def7f130708682c197ba3/data/smoke_test/russian_sample_data/ru.wav" -o testdata/tinyasr/ru.wav
+	@echo "9169f0202f4e34c5e9d0bdcc1105c99300519adcfc59c542393f1049c235b1f8  testdata/tinyasr/ru.wav" | shasum -a 256 -c -
+	curl -fsSL --retry 3 "https://raw.githubusercontent.com/ShkarupyloMaksym/GMST/0a5ff5906797f2b12182376ea5f8695c3e2c6066/tests/fixtures/uk.wav" -o testdata/tinyasr/uk.wav
+	@echo "aebebc62ca0dd8567a96b2d372f644d738b0c3e9245351cadb0bf5c04aa33f80  testdata/tinyasr/uk.wav" | shasum -a 256 -c -
 
 test-speech: check-env speech-fixture
-	SPEAK2TYPE_TEST_SPEECH=testdata go test $(GO_TAG_FLAGS) -count=1 -v -run '^TestTinyASRSpeech$$' ./internal/e2e
+	SPEAK2TYPE_TEST_SPEECH=testdata/tinyasr go test $(GO_TAG_FLAGS) -count=1 -v -run '^TestTinyASRSpeech$$' ./internal/e2e
 
 ifeq ($(GITHUB_ACTIONS),true)
 test: speech-fixture
-test: export SPEAK2TYPE_TEST_SPEECH := testdata
+test: export SPEAK2TYPE_TEST_SPEECH := testdata/tinyasr
 endif
 
 test: check-env

@@ -32,12 +32,13 @@ func TestTinyASRSpeech(t *testing.T) {
 	}{
 		{"jfk.wav", "en", "country", "fellow"},
 		{"ru.wav", "ru", "месте", "должен"},
+		{"uk.wav", "uk", "воду", "хто"},
 	} {
 		samples, err := audio.ReadWavFile(filepath.Join(path, tc.file))
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, lang := range []string{"auto", tc.language} {
+		for _, lang := range []string{tc.language, "auto"} {
 			if err := svc.SetLanguageMode(lang); err != nil {
 				t.Fatal(err)
 			}
@@ -50,7 +51,7 @@ func TestTinyASRSpeech(t *testing.T) {
 				t.Logf("%s/%s: %.2fs of speech in %v", tc.file, lang, res.EndSec, time.Since(start))
 				transcript := strings.ToLower(res.Text)
 				if res.Error != nil || !strings.Contains(transcript, tc.word1) || !strings.Contains(transcript, tc.word2) {
-					t.Fatalf("%s: unexpected result %q, %v", lang, res.Text, res.Error)
+					t.Errorf("%s/%s: unexpected result %q, %v", tc.file, lang, res.Text, res.Error)
 				}
 			case <-time.After(45 * time.Second):
 				t.Fatalf("%s: timeout waiting for ASR", lang)
