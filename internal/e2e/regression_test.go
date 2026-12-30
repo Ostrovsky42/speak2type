@@ -3,6 +3,7 @@ package e2e
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/Ostrovsky42/speak2type/internal/audio"
@@ -28,7 +29,11 @@ func findProjectRoot() string {
 func TestE2E_VAD_Regression(t *testing.T) {
 	// Root detection for libs/models
 	projectRoot := findProjectRoot()
-	libPath := filepath.Join(projectRoot, "third_party/lib/libonnxruntime.so")
+	libName := "libonnxruntime.so"
+	if runtime.GOOS == "darwin" {
+		libName = "libonnxruntime.dylib"
+	}
+	libPath := filepath.Join(projectRoot, "third_party/lib", libName)
 	modelPath := filepath.Join(projectRoot, "models/silero_vad.onnx")
 
 	t.Logf("Project Root: %s", projectRoot)
@@ -59,9 +64,6 @@ func TestE2E_VAD_Regression(t *testing.T) {
 	t.Run("Tone (Non-Speech)", func(t *testing.T) {
 		path := filepath.Join(projectRoot, "testdata/tone_1khz.wav")
 		t.Logf("Reading wav from %s", path)
-		if _, err := os.Stat(path); os.IsNotExist(err) {
-			t.Skipf("test wav missing at %s", path)
-		}
 		if _, err := os.Stat(path); os.IsNotExist(err) {
 			t.Skipf("test wav missing at %s", path)
 		}
@@ -98,6 +100,9 @@ func TestE2E_VAD_Regression(t *testing.T) {
 
 	t.Run("Noise (Silence)", func(t *testing.T) {
 		path := filepath.Join(projectRoot, "testdata/noise_keyboard.wav")
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			t.Skipf("test wav missing at %s", path)
+		}
 		samples, err := audio.ReadWavFile(path)
 		if err != nil {
 			t.Fatalf("Failed to read test wav: %v", err)

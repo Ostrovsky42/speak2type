@@ -5,11 +5,12 @@
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # Source the setup script to get the values
-source "$PROJECT_ROOT/scripts/setup_env.sh" > /dev/null
+source "$PROJECT_ROOT/scripts/setup_env.sh" > /dev/null || exit 1
 
 if [ "$1" == "--json" ]; then
     # JSON output
     echo "{"
+    echo "  \"GOFLAGS\": \"$GOFLAGS\","
     echo "  \"CGO_CFLAGS\": \"$CGO_CFLAGS\","
     echo "  \"CGO_LDFLAGS\": \"$CGO_LDFLAGS\","
     echo "  \"LD_LIBRARY_PATH\": \"$LD_LIBRARY_PATH\","
@@ -17,6 +18,7 @@ if [ "$1" == "--json" ]; then
     echo "}"
 else
     # Standard Key=Value output
+    echo "GOFLAGS=$GOFLAGS"
     echo "CGO_CFLAGS=$CGO_CFLAGS"
     echo "CGO_LDFLAGS=$CGO_LDFLAGS"
     echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH"

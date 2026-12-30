@@ -59,15 +59,37 @@ Log level (run flag):
 speak2type run --log-level warn
 ```
 
-Local ASR model path (for example, a local large-v3-turbo GGML model):
+### Offline dictation
+
+TinyASR is the default provider. Run one command at a time and stop the previous session before switching.
+
 ```bash
-speak2type run --asr-provider local --asr-model models/ggml-large-v3-turbo-q5_0.bin
+speak2type run --asr-provider tinyasr --lang auto
+speak2type run --asr-provider tinyasr --lang ru --asr-prompt "PostgreSQL, Kubernetes, Speak2Type"
+speak2type run --asr-provider tinyasr --lang uk --asr-model models/en-ru-uk.tzf
 ```
 
-Cloud ASR providers:
+The default pack supports Russian (`ru`), Ukrainian (`uk`) and English (`en`). In `auto` mode, TinyLID selects one language for each audio window. If it guesses the wrong language for a short phrase, specify `--lang`. Use `--asr-prompt` to suggest names and technical terms to the local decoder. The terms are hints and may still be misrecognized.
+
+TinyASR uses an unpacked `.tzf` file. `--asr-model` selects the speech model, while `--model` selects the voice activity detector. The output is plain text with punctuation, without word timestamps or automatic paragraph breaks.
+
+### Upgrading from Whisper
+
+Run `make deps` and `make build` after updating. Existing configurations with `asr.provider` set to `local` and the former default `models/ggml-base.bin` now use TinyASR. A custom GGML path with `local` continues to select Whisper. To migrate a custom configuration, set `provider` to `tinyasr` and `model_path` to `models/en-ru-uk.tzf` as in the example below.
+
+To keep using Whisper, [build both engines](INSTALL.md#optional-whisper-build) and explicitly select `whisper`.
+
 ```bash
-OPENAI_API_KEY=... speak2type run --asr-provider openai --asr-cloud-model gpt-4o-mini-transcribe
-GROQ_API_KEY=... speak2type run --asr-provider groq --asr-cloud-model whisper-large-v3-turbo
+speak2type run --asr-provider whisper --asr-model models/ggml-base.bin --lang ru
+```
+
+### Cloud ASR providers
+
+Selecting OpenAI or Groq sends audio to that provider. A local recognition error never triggers an automatic cloud retry. Set `OPENAI_API_KEY` or `GROQ_API_KEY` in your shell before running the corresponding command.
+
+```bash
+speak2type run --asr-provider openai --asr-cloud-model gpt-4o-mini-transcribe
+speak2type run --asr-provider groq --asr-cloud-model whisper-large-v3-turbo
 ```
 
 Useful cloud flags:
@@ -94,8 +116,8 @@ Example:
     "hotkey": "f8"
   },
   "asr": {
-    "provider": "local",
-    "model_path": "models/ggml-base.bin",
+    "provider": "tinyasr",
+    "model_path": "models/en-ru-uk.tzf",
     "language_mode": "auto",
     "model": "",
     "openai_api_key": "",

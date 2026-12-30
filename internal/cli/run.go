@@ -34,16 +34,16 @@ import (
 func RunSession(args []string) int {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	deviceIndex := fs.Int("device-index", -1, "capture device index")
-	lang := fs.String("lang", "ru", "ASR language")
+	lang := fs.String("lang", "ru", "ASR language (bundled TinyASR: auto, en, ru, uk)")
 	modelPath := fs.String("model", "models/silero_vad.onnx", "path to silero_vad.onnx")
-	asrModelPath := fs.String("asr-model", "", "path to local Whisper ggml model (overrides config asr.model_path)")
-	asrProvider := fs.String("asr-provider", "", "ASR provider: local, openai, or groq (overrides config asr.provider)")
+	asrModelPath := fs.String("asr-model", "", "path to a local TinyASR .tzf or Whisper GGML model (overrides config asr.model_path)")
+	asrProvider := fs.String("asr-provider", "", "ASR provider: tinyasr, whisper, local (legacy), openai, or groq (overrides config asr.provider)")
 	asrCloudModel := fs.String("asr-cloud-model", "", "cloud ASR model ID (overrides config asr.model)")
 	asrEndpoint := fs.String("asr-endpoint", "", "OpenAI-compatible transcription endpoint override")
 	asrAPIKeyEnv := fs.String("asr-api-key-env", "", "environment variable containing cloud ASR API key")
-	asrPrompt := fs.String("asr-prompt", "", "optional ASR context prompt for cloud providers")
+	asrPrompt := fs.String("asr-prompt", "", "optional TinyASR context terms or cloud ASR prompt")
 	asrResponseFormat := fs.String("asr-response-format", "", "cloud ASR response format: json or text")
-	asrTimeout := fs.Duration("asr-timeout", 0, "cloud ASR request timeout (e.g. 10s, overrides config asr.timeout_seconds)")
+	asrTimeout := fs.Duration("asr-timeout", 0, "ASR window timeout (e.g. 10s, overrides config asr.timeout_seconds)")
 	singleLogit := fs.Bool("single-logit", false, "treat VAD output as logit")
 	forceWayland := fs.Bool("force-wayland-inject", false, "allow text injection on Wayland (risky)")
 	noRestore := fs.Bool("no-restore", false, "don't restore clipboard after paste")
@@ -191,14 +191,13 @@ func RunSession(args []string) int {
 			})
 			return err
 		}
-		cfgValue.Store(newCfg)
-		cfg = newCfg
 		if applyConfig != nil {
 			if err := applyConfig(newCfg); err != nil {
 				return err
 			}
 		}
 
+		cfgValue.Store(newCfg)
 		if !hotkeyOverride && newCfg.Session.Hotkey != "" && newCfg.Session.Hotkey != hotkeyValue {
 			log.Printf("config hotkey changed to %q; restart required to apply", newCfg.Session.Hotkey)
 		}
@@ -256,22 +255,8 @@ func RunSession(args []string) int {
 
 	buildASRConfig := func(source *config.Config) asr.ASRConfig {
 		base := asr.DefaultConfig()
-		base.Provider = strings.TrimSpace(source.ASR.Provider)
-		if base.Provider == "" {
-			base.Provider = asr.DefaultConfig().Provider
-		}
-		if strings.TrimSpace(*asrProvider) != "" {
-			base.Provider = strings.TrimSpace(*asrProvider)
-		}
-
-		base.ModelPath = strings.TrimSpace(source.ASR.ModelPath)
-		if base.ModelPath == "" {
-			base.ModelPath = asr.DefaultConfig().ModelPath
-		}
-		if strings.TrimSpace(*asrModelPath) != "" {
-			base.ModelPath = strings.TrimSpace(*asrModelPath)
-		}
-
+		base.Provider, base.ModelPath = source.ASR.ResolveASR(*asrProvider, *asrModelPath)
+		base.VADPath = vadConfig.ModelPath
 		base.Model = strings.TrimSpace(source.ASR.Model)
 		if strings.TrimSpace(*asrCloudModel) != "" {
 			base.Model = strings.TrimSpace(*asrCloudModel)
@@ -435,7 +420,9 @@ func RunSession(args []string) int {
 		}
 
 		if nextASRConfig.LanguageMode != asrSvc.LanguageMode() {
-			asrSvc.SetLanguageMode(nextASRConfig.LanguageMode)
+			if err := asrSvc.SetLanguageMode(nextASRConfig.LanguageMode); err != nil {
+				return err
+			}
 			orch.SetLanguage(nextASRConfig.LanguageMode)
 		}
 		return nil
@@ -492,15 +479,18 @@ func RunSession(args []string) int {
 			if lang == "" {
 				return nil, fmt.Errorf("lang is required")
 			}
-			asrSvc.SetLanguageMode(lang)
+			if err := asrSvc.SetLanguageMode(lang); err != nil {
+				return nil, err
+			}
 			orch.SetLanguage(lang)
-			cfgUpdate, ok := cfgValue.Load().(*config.Config)
-			if ok && cfgUpdate != nil {
+			current, ok := cfgValue.Load().(*config.Config)
+			if ok && current != nil {
+				cfgUpdate := *current
 				cfgUpdate.ASR.LanguageMode = lang
 				if err := cfgUpdate.Save(); err != nil {
 					log.Printf("config save failed: %v", err)
 				}
-				cfgValue.Store(cfgUpdate)
+				cfgValue.Store(&cfgUpdate)
 			}
 			return orch.GetIPCState(), nil
 		case "quit":

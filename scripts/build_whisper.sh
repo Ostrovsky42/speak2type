@@ -27,7 +27,7 @@ cmake --build build -j"$JOBS" --config Release
 echo "   Copying shared libraries to $LIB_DIR..."
 find build -type f -o -type l | while read -r file; do
     case "$(basename "$file")" in
-        libwhisper.so*|libwhisper.dylib*|libggml.so*|libggml.dylib*|libggml-base.so*|libggml-base.dylib*|libggml-cpu.so*|libggml-cpu.dylib*)
+        libwhisper.so*|libwhisper*.dylib*|libggml.so*|libggml*.dylib*|libggml-base.so*|libggml-cpu.so*)
             cp -L "$file" "$LIB_DIR/"
             ;;
     esac

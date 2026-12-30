@@ -75,7 +75,8 @@ type Orchestrator struct {
 	isSpeaking         bool
 	silenceStart       time.Time // Track silence duration
 
-	pendingASR int // Counter for in-flight ASR jobs
+	pendingASR     int  // Counter for in-flight ASR jobs
+	submittedAudio bool // A window was accepted during this session, even if already drained
 
 	committedLen              int
 	transcriptionFinished     bool
@@ -219,6 +220,7 @@ func (o *Orchestrator) StartSession(mode Mode) error {
 	o.deps.Merger.Reset()
 	o.speechBuffer = nil
 	o.sessionAudioBuffer = nil
+	o.submittedAudio = false
 	o.isSpeaking = false
 	o.preRollBuffer = nil
 	o.committedLen = 0
@@ -266,15 +268,11 @@ func (o *Orchestrator) StopSession() {
 		Level: event.LevelInfo,
 		State: event.StateTranscribing,
 	})
-	o.mu.Unlock()
-
-	// Stop Audio immediately to stop capturing
+	// Keep the transition and final submissions atomic with respect to result
+	// accounting. A fast result must not finish the session before the tail is queued.
 	_ = o.deps.Audio.Stop()
-
-	// Flush any remaining speech buffer up to ASR
-	o.mu.Lock()
 	o.flushAudioLocked()
-	if o.pendingASR == 0 {
+	if !o.submittedAudio {
 		o.flushSessionAudioFallbackLocked()
 	}
 	done := o.pendingASR == 0
@@ -452,6 +450,9 @@ func (o *Orchestrator) flushAudioLocked() {
 }
 
 func (o *Orchestrator) appendSessionAudioLocked(chunk []float32) {
+	if o.submittedAudio {
+		return // Fallback is only for sessions where VAD never submitted speech.
+	}
 	o.sessionAudioBuffer = append(o.sessionAudioBuffer, chunk...)
 	maxSamples := o.conf.SampleRate * 30
 	if maxSamples <= 0 {
@@ -489,6 +490,8 @@ func (o *Orchestrator) submitAudioLocked(samples []float32, source string) {
 		}
 	}
 	if err == nil {
+		o.submittedAudio = true
+		o.sessionAudioBuffer = nil
 		o.pendingASR++
 		fmt.Printf(" [Orch] Submitted %s audio to ASR: %.2fs (%d samples)\n", source, float64(len(buf))/float64(o.effectiveSampleRate()), len(buf))
 	} else {

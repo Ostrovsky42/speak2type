@@ -15,7 +15,7 @@ type AudioWindow struct {
 // TranscriptionChunk represents the result of transcription.
 type TranscriptionChunk struct {
 	Text     string
-	Language string // "ru", "en", "auto"
+	Language string // "ru", "en", "uk", "auto"
 	StartSec float32
 	EndSec   float32
 	Prob     float32
@@ -41,10 +41,7 @@ type ASRService struct {
 
 // NewASRService creates and initializes the ASR service.
 func NewASRService(config ASRConfig) (*ASRService, error) {
-	config.Provider = normalizeProvider(config.Provider)
-	if config.SampleRate == 0 {
-		config.SampleRate = 16000
-	}
+	config = config.normalized()
 
 	provider, err := newProvider(config)
 	if err != nil {
@@ -166,10 +163,7 @@ func (s *ASRService) processWindow(window AudioWindow) {
 
 // Reconfigure swaps the active ASR provider while keeping queues and workers alive.
 func (s *ASRService) Reconfigure(config ASRConfig) error {
-	config.Provider = normalizeProvider(config.Provider)
-	if config.SampleRate == 0 {
-		config.SampleRate = 16000
-	}
+	config = config.normalized()
 
 	provider, err := newProvider(config)
 	if err != nil {
@@ -196,13 +190,16 @@ func (s *ASRService) Config() ASRConfig {
 }
 
 // SetLanguageMode updates the ASR language mode at runtime.
-func (s *ASRService) SetLanguageMode(lang string) {
+func (s *ASRService) SetLanguageMode(lang string) error {
 	s.mu.Lock()
-	s.config.LanguageMode = lang
+	defer s.mu.Unlock()
 	if setter, ok := s.provider.(languageSetter); ok {
-		setter.SetLanguageMode(lang)
+		if err := setter.SetLanguageMode(lang); err != nil {
+			return err
+		}
 	}
-	s.mu.Unlock()
+	s.config.LanguageMode = lang
+	return nil
 }
 
 // LanguageMode returns the current ASR language mode.

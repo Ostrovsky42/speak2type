@@ -1,3 +1,5 @@
+//go:build tray
+
 package tray
 
 import (
@@ -12,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Ostrovsky42/speak2type/internal/asr"
 	"github.com/Ostrovsky42/speak2type/internal/cli"
 	"github.com/Ostrovsky42/speak2type/internal/daemon"
 	"github.com/Ostrovsky42/speak2type/internal/event"
@@ -77,13 +80,17 @@ func onReady() {
 
 	systray.AddSeparator()
 	mASR := systray.AddMenuItem("ASR Provider", "Select speech recognition provider")
-	mASRLocal := mASR.AddSubMenuItemCheckbox("Local whisper.cpp", "Use local Whisper model", true)
+	mASRTiny := mASR.AddSubMenuItemCheckbox("Local TinyASR", "Use the offline TinyASR pack", true)
+	mASRWhisper := mASR.AddSubMenuItemCheckbox("Local whisper.cpp", "Requires a WITH_WHISPER=1 build", false)
+	if !asr.WhisperEnabled {
+		mASRWhisper.Disable()
+	}
 	mASROpenAI := mASR.AddSubMenuItemCheckbox("OpenAI", "Use OpenAI audio transcriptions", false)
 	mASRGroq := mASR.AddSubMenuItemCheckbox("Groq", "Use Groq speech-to-text", false)
 	mASR.AddSubMenuItem("Changes apply immediately", "Saved provider settings are reloaded by the daemon").Disable()
 	mOpenAIKey := mASR.AddSubMenuItem("Set OpenAI API Key", "Store OpenAI API key in config")
 	mGroqKey := mASR.AddSubMenuItem("Set Groq API Key", "Store Groq API key in config")
-	applyASRProviderChecks(mASRLocal, mASROpenAI, mASRGroq)
+	applyASRProviderChecks(mASRTiny, mASRWhisper, mASROpenAI, mASRGroq)
 
 	systray.AddSeparator()
 	mDoctor := systray.AddMenuItem("Run Doctor", "Check system status")
@@ -141,17 +148,21 @@ func onReady() {
 				callIPC("set_profile", map[string]string{"profile": "dictation"})
 			case <-mCom.ClickedCh:
 				callIPC("set_profile", map[string]string{"profile": "commands"})
-			case <-mASRLocal.ClickedCh:
-				if saveASRProvider("local") == nil {
-					applyASRProviderChecks(mASRLocal, mASROpenAI, mASRGroq)
+			case <-mASRTiny.ClickedCh:
+				if saveASRProvider(asr.ProviderTinyASR) == nil {
+					applyASRProviderChecks(mASRTiny, mASRWhisper, mASROpenAI, mASRGroq)
+				}
+			case <-mASRWhisper.ClickedCh:
+				if saveASRProvider(asr.ProviderWhisper) == nil {
+					applyASRProviderChecks(mASRTiny, mASRWhisper, mASROpenAI, mASRGroq)
 				}
 			case <-mASROpenAI.ClickedCh:
 				if saveASRProvider("openai") == nil {
-					applyASRProviderChecks(mASRLocal, mASROpenAI, mASRGroq)
+					applyASRProviderChecks(mASRTiny, mASRWhisper, mASROpenAI, mASRGroq)
 				}
 			case <-mASRGroq.ClickedCh:
 				if saveASRProvider("groq") == nil {
-					applyASRProviderChecks(mASRLocal, mASROpenAI, mASRGroq)
+					applyASRProviderChecks(mASRTiny, mASRWhisper, mASROpenAI, mASRGroq)
 				}
 			case <-mOpenAIKey.ClickedCh:
 				if key := promptSecret("OpenAI API Key"); key != "" {
@@ -413,7 +424,7 @@ func saveASRProvider(provider string) error {
 	if err != nil {
 		return err
 	}
-	cfg.ASR.Provider = provider
+	cfg.ASR.Provider, cfg.ASR.ModelPath = cfg.ASR.ResolveASR(provider, "")
 	switch provider {
 	case "openai":
 		if strings.TrimSpace(cfg.ASR.Model) == "" || strings.HasPrefix(cfg.ASR.Model, "whisper-") {
@@ -466,24 +477,24 @@ func saveASRAPIKey(provider, key string) error {
 	return nil
 }
 
-func applyASRProviderChecks(local, openai, groq *systray.MenuItem) {
-	provider := "local"
+func applyASRProviderChecks(tiny, whisper, openai, groq *systray.MenuItem) {
+	provider := asr.ProviderTinyASR
 	if cfg, err := config.Load(); err == nil {
-		provider = strings.ToLower(strings.TrimSpace(cfg.ASR.Provider))
+		provider, _ = cfg.ASR.ResolveASR("", "")
 	}
-	if provider == "" {
-		provider = "local"
-	}
-	local.Uncheck()
+	tiny.Uncheck()
+	whisper.Uncheck()
 	openai.Uncheck()
 	groq.Uncheck()
 	switch provider {
-	case "openai":
+	case asr.ProviderOpenAI:
 		openai.Check()
-	case "groq":
+	case asr.ProviderGroq:
 		groq.Check()
-	default:
-		local.Check()
+	case asr.ProviderWhisper:
+		whisper.Check()
+	case asr.ProviderTinyASR:
+		tiny.Check()
 	}
 }
 

@@ -11,6 +11,9 @@ import (
 	whisper "github.com/ggerganov/whisper.cpp/bindings/go"
 )
 
+// WhisperEnabled reports whether the binary includes whisper.cpp.
+const WhisperEnabled = true
+
 // LocalProvider transcribes audio with the local whisper.cpp binding.
 type LocalProvider struct {
 	mu      sync.RWMutex
@@ -82,10 +85,11 @@ func (p *LocalProvider) Transcribe(ctx context.Context, samples []float32) (stri
 }
 
 // SetLanguageMode updates the local whisper language hint.
-func (p *LocalProvider) SetLanguageMode(lang string) {
+func (p *LocalProvider) SetLanguageMode(lang string) error {
 	p.mu.Lock()
 	p.lang = lang
 	p.mu.Unlock()
+	return nil
 }
 
 // Close releases the whisper.cpp context.
