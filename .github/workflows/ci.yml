@@ -15,13 +15,14 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: '1.26.x'
+          check-latest: true
           cache: true
 
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake pkg-config libasound2-dev portaudio19-dev libx11-dev libxtst-dev libpng-dev xclip
+          sudo apt-get install -y build-essential cmake pkg-config libasound2-dev portaudio19-dev libx11-dev libx11-xcb-dev libxtst-dev libpng-dev xclip libayatana-appindicator3-dev libxkbcommon-x11-dev python3-tk x11-utils xvfb xauth xdotool openbox pulseaudio pulseaudio-utils
 
       - name: Install Go analysis tools
         run: |
@@ -37,6 +38,13 @@ jobs:
       - name: Test
         run: make test BUILD_TAGS=nohook
 
+      - name: Build Linux tray with hooks
+        run: make build BUILD_TAGS=tray
+
+      - name: Test tray and concurrent state changes
+        run: |
+          go test -race -tags "nohook,tinyasr,no_whisper,tray" ./internal/cli/tray ./internal/ipc ./internal/audio ./internal/input ./internal/cli ./internal/vad ./internal/asr ./internal/session ./internal/merger ./pkg/config
+
       - name: Vet
         run: make vet BUILD_TAGS=nohook
 
@@ -46,11 +54,38 @@ jobs:
       - name: Vulnerability scan
         run: make govulncheck BUILD_TAGS=nohook
 
-      - name: Build full Linux hook path
-        run: make build BUILD_TAGS=
+      - name: Build and package full Linux hook path
+        run: make dist BUILD_TAGS=
+
+      - name: Check Ubuntu diagnostics on a virtual microphone and X11 desktop
+        run: |
+          /usr/bin/python3 -B -m unittest discover -s scripts -p 'test_ubuntu_check.py' -v
+          cp scripts/ubuntu_check.py docs/ubuntu-check.ru.md dist/
+          make speech-fixture
+          timeout 210s xvfb-run -a -s '-screen 0 1440x900x24' bash scripts/test_ubuntu_x11.sh
 
       - name: Vulnerability scan full Linux path
         run: make govulncheck BUILD_TAGS=
+
+      - name: Package the tested Ubuntu lab
+        uses: actions/upload-artifact@v4
+        with:
+          name: speak2type-ubuntu-amd64
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            dist/speak2type
+            dist/ubuntu_check.py
+            dist/ubuntu-check.ru.md
+            dist/lib/
+            dist/models/
+            dist/LICENSE*
+            dist/THIRD_PARTY_LICENSES.md
+
+      - name: Verify optional Whisper build and local engine switching
+        run: |
+          make WITH_WHISPER=1 deps build BUILD_TAGS=nohook
+          make WITH_WHISPER=1 test-speech compare-asr BUILD_TAGS=nohook
 
 
   macos:
@@ -62,7 +97,8 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: '1.26.x'
+          check-latest: true
           cache: true
 
       - name: Install system dependencies
@@ -76,8 +112,8 @@ jobs:
       - name: Download pinned native dependencies and models
         run: make deps
 
-      - name: Build macOS nohook path
-        run: make build BUILD_TAGS=nohook
+      - name: Build and package macOS nohook path
+        run: make dist BUILD_TAGS=nohook
 
       - name: Test macOS nohook path
         run: make test BUILD_TAGS=nohook

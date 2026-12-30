@@ -1,6 +1,7 @@
 package input
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -38,6 +39,8 @@ type Config struct {
 	FocusDelay   time.Duration // Delay before paste (e.g. 100ms)
 	SettleDelay  time.Duration // Delay after write before Ctrl+V (e.g. 100ms)
 	PasteDelay   time.Duration // Delay after Ctrl+V before restore (e.g. 700ms)
+
+	DisableFocusGuard bool
 }
 
 // NewKeyboardInjector creates a new input injector.
@@ -45,7 +48,7 @@ func NewKeyboardInjector(cfg Config) (*KeyboardInjector, error) {
 	sessionType := os.Getenv("XDG_SESSION_TYPE")
 	isWayland := sessionType == "wayland"
 
-	if runtime.GOOS == "linux" && os.Getenv("DISPLAY") == "" && !isWayland {
+	if !cfg.DryRun && runtime.GOOS == "linux" && os.Getenv("DISPLAY") == "" && !isWayland {
 		return nil, fmt.Errorf("DISPLAY not set and not in Wayland: input injection impossible")
 	}
 
@@ -70,6 +73,11 @@ func (s *KeyboardInjector) CaptureTargetWindow() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	// Never capture or activate a desktop window during a diagnostic run.
+	if s.conf.DryRun || !s.enabled {
+		s.targetWindow = nil
+		return ""
+	}
 	label := activeWindowLabel()
 	s.targetWindow = &targetWindow{
 		handle: robotgo.GetActive(),
@@ -99,10 +107,11 @@ func (s *KeyboardInjector) IsTargetWindowActive() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.targetWindow == nil {
-		return true
-	}
-	return reflect.DeepEqual(robotgo.GetActive(), s.targetWindow.handle)
+	return s.targetActiveLocked()
+}
+
+func (s *KeyboardInjector) targetActiveLocked() bool {
+	return s.targetWindow == nil || reflect.DeepEqual(robotgo.GetActive(), s.targetWindow.handle)
 }
 
 func activeWindowLabel() string {
@@ -119,7 +128,7 @@ func (s *KeyboardInjector) Type(text string) error {
 	defer s.mu.Unlock()
 
 	if s.conf.DryRun {
-		log.Printf("[DRY-RUN] Would type: %q", text)
+		log.Printf("[DRY-RUN] Would type %d bytes", len(text))
 		return nil
 	}
 
@@ -127,7 +136,6 @@ func (s *KeyboardInjector) Type(text string) error {
 		return ErrInjectionDisabled
 	}
 
-	log.Printf("⌨️  Typing text: %q", text)
 	robotgo.Type(text)
 	return nil
 }
@@ -135,11 +143,20 @@ func (s *KeyboardInjector) Type(text string) error {
 // Paste uses clipboard + Ctrl/Cmd+V to inject text instantly.
 // Accepts restoreClipboard boolean to optionally preserve user's clipboard.
 func (s *KeyboardInjector) Paste(text string, restoreClipboard bool) error {
+	return s.PasteContext(context.Background(), text, restoreClipboard)
+}
+
+// PasteContext allows cancellation until V is pressed. After that point the
+// target still needs time to read the clipboard before it can be restored.
+func (s *KeyboardInjector) PasteContext(ctx context.Context, text string, restoreClipboard bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	if s.conf.DryRun {
-		log.Printf("[DRY-RUN] Would paste: %q (restore=%v)", text, restoreClipboard)
+		log.Printf("[DRY-RUN] Would paste %d bytes (restore=%v)", len(text), restoreClipboard)
 		return nil
 	}
 
@@ -147,62 +164,124 @@ func (s *KeyboardInjector) Paste(text string, restoreClipboard bool) error {
 		return ErrInjectionDisabled
 	}
 
-	// 0. Focus Delay
-	if s.conf.FocusDelay > 0 {
-		time.Sleep(s.conf.FocusDelay)
+	ops := pasteOps{
+		read:   robotgo.ReadAll,
+		write:  robotgo.WriteAll,
+		active: s.targetActiveLocked,
+		down:   func(k string) error { return robotgo.KeyDown(k) },
+		tap:    func(k string) error { return robotgo.KeyTap(k) },
+		up:     func(k string) error { return robotgo.KeyUp(k) },
+		sleep:  pasteDelay,
 	}
+	return ops.paste(ctx, s.conf, text, restoreClipboard)
+}
 
-	// 1. Save current clipboard if requested
-	var originalContent string
-	var err error
-	if restoreClipboard {
-		originalContent, err = robotgo.ReadAll()
+type pasteOps struct {
+	read          func() (string, error)
+	write         func(string) error
+	active        func() bool
+	down, tap, up func(string) error
+	sleep         func(context.Context, time.Duration)
+}
+
+func pasteDelay(ctx context.Context, delay time.Duration) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(delay):
+	}
+}
+
+// Clipboard APIs provide no atomic compare-and-swap. Check ownership as
+// late as possible, both before the shortcut and before restoring the text.
+func (ops pasteOps) paste(ctx context.Context, cfg Config, text string, restore bool) (err error) {
+	if cfg.FocusDelay > 0 {
+		ops.sleep(ctx, cfg.FocusDelay)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !cfg.DisableFocusGuard && !ops.active() {
+		return errors.New("paste cancelled: target window changed")
+	}
+	var original string
+	if restore {
+		original, err = ops.read()
 		if err != nil {
-			log.Printf("⚠️  Failed to read clipboard for restore: %v", err)
-			restoreClipboard = false
+			return fmt.Errorf("save clipboard: %w", err)
 		}
 	}
-
-	log.Printf("📋 Pasting text: %q", text)
-
-	// 2. Set new content
-	robotgo.WriteAll(text)
-
-	// 3. Settle delay
-	if s.conf.SettleDelay > 0 {
-		time.Sleep(s.conf.SettleDelay)
-	} else {
-		time.Sleep(150 * time.Millisecond) // Slightly more conservative
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := ops.write(text); err != nil {
+		return fmt.Errorf("write clipboard: %w", err)
 	}
 
-	// 4. Trigger Paste (Ctrl+V / Cmd+V)
+	tapped := false
+	if restore {
+		defer func() {
+			if tapped {
+				if cfg.PasteDelay <= 0 {
+					cfg.PasteDelay = 700 * time.Millisecond
+				}
+				ops.sleep(context.Background(), cfg.PasteDelay)
+			}
+			current, readErr := ops.read()
+			if readErr != nil {
+				err = errors.Join(err, fmt.Errorf("check clipboard before restore: %w", readErr))
+			} else if current == text {
+				if writeErr := ops.write(original); writeErr != nil {
+					err = errors.Join(err, fmt.Errorf("restore clipboard: %w", writeErr))
+				}
+			}
+		}()
+	}
+
+	if cfg.SettleDelay <= 0 {
+		cfg.SettleDelay = 150 * time.Millisecond
+	}
+	ops.sleep(ctx, cfg.SettleDelay)
+	check := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		current, err := ops.read()
+		if err != nil {
+			return fmt.Errorf("verify clipboard: %w", err)
+		}
+		if current != text {
+			return errors.New("paste cancelled: clipboard changed")
+		}
+		if !cfg.DisableFocusGuard && !ops.active() {
+			return errors.New("paste cancelled: target window changed")
+		}
+		return ctx.Err()
+	}
+	if err := check(); err != nil {
+		return err
+	}
+
+	modifier := "control"
 	if runtime.GOOS == "darwin" {
-		robotgo.KeyDown("command")
-		time.Sleep(20 * time.Millisecond)
-		robotgo.KeyTap("v")
-		time.Sleep(20 * time.Millisecond)
-		robotgo.KeyUp("command")
-	} else {
-		robotgo.KeyDown("control")
-		time.Sleep(20 * time.Millisecond)
-		robotgo.KeyTap("v")
-		time.Sleep(20 * time.Millisecond)
-		robotgo.KeyUp("control")
+		modifier = "command"
 	}
-
-	// 5. Paste delay
-	if s.conf.PasteDelay > 0 {
-		time.Sleep(s.conf.PasteDelay)
-	} else {
-		time.Sleep(700 * time.Millisecond) // Give X11/Wayland clients time to request clipboard data
+	defer func() {
+		if upErr := ops.up(modifier); upErr != nil {
+			err = errors.Join(err, fmt.Errorf("release paste modifier: %w", upErr))
+		}
+	}()
+	if err := ops.down(modifier); err != nil {
+		return fmt.Errorf("press paste modifier: %w", err)
 	}
-
-	// 6. Restore original content
-	if restoreClipboard {
-		robotgo.WriteAll(originalContent)
-		log.Println("📋 Restored original clipboard content")
+	ops.sleep(ctx, 20*time.Millisecond)
+	if err := check(); err != nil {
+		return err
 	}
-
+	tapped = true
+	if err := ops.tap("v"); err != nil {
+		return fmt.Errorf("press paste key: %w", err)
+	}
+	ops.sleep(context.Background(), 20*time.Millisecond)
 	return nil
 }
 

@@ -87,7 +87,12 @@ fi
 tar -xzf "$TMP_DIR/onnx.tgz" -C "$TMP_DIR"
 EXTRACTED_DIR="$TMP_DIR/onnxruntime-${OS}-${ARCH}-${ONNX_VERSION}"
 
-cp "$EXTRACTED_DIR/lib/"libonnxruntime* "$LIB_DIR/"
+# The macOS archive also contains a .dSYM directory next to the dylib.
+for lib in "$EXTRACTED_DIR/lib/"libonnxruntime*; do
+    if [ -f "$lib" ]; then
+        cp -L "$lib" "$LIB_DIR/"
+    fi
+done
 verify_sha256 "$LIB_DIR/$LIB_NAME" "$LIB_SHA256"
 
 echo "✅ ONNX Runtime libraries installed to $LIB_DIR"

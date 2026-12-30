@@ -1,3 +1,5 @@
+//go:build tray
+
 package tray
 
 import (
@@ -12,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Ostrovsky42/speak2type/internal/asr"
 	"github.com/Ostrovsky42/speak2type/internal/cli"
 	"github.com/Ostrovsky42/speak2type/internal/daemon"
 	"github.com/Ostrovsky42/speak2type/internal/event"
@@ -27,9 +30,6 @@ var iconIdle []byte
 var iconRecording []byte
 
 var (
-	client *ipc.Client
-	cMu    sync.Mutex
-
 	stateMu       sync.Mutex
 	currentState  event.State = event.StateIdle
 	currentHotkey             = ""
@@ -64,7 +64,7 @@ func onReady() {
 	systray.AddSeparator()
 
 	mLang := systray.AddMenuItem("Language", "Select ASR language")
-	mAuto := mLang.AddSubMenuItemCheckbox("Auto-detect", "", true)
+	mAuto := mLang.AddSubMenuItemCheckbox("Auto-detect", "", false)
 	mEn := mLang.AddSubMenuItemCheckbox("English", "", false)
 	mUk := mLang.AddSubMenuItemCheckbox("Ukrainian", "", false)
 	mRu := mLang.AddSubMenuItemCheckbox("Russian", "", false)
@@ -72,18 +72,21 @@ func onReady() {
 
 	systray.AddSeparator()
 	mProfile := systray.AddMenuItem("Profile", "Select behavior profile")
-	mDic := mProfile.AddSubMenuItemCheckbox("Dictation", "Long pauses, stable", true)
+	mDic := mProfile.AddSubMenuItemCheckbox("Dictation", "Long pauses, stable", false)
 	mCom := mProfile.AddSubMenuItemCheckbox("Commands", "Fast reaction", false)
 
 	systray.AddSeparator()
 	mASR := systray.AddMenuItem("ASR Provider", "Select speech recognition provider")
-	mASRLocal := mASR.AddSubMenuItemCheckbox("Local whisper.cpp", "Use local Whisper model", true)
+	mASRTiny := mASR.AddSubMenuItemCheckbox("Local TinyASR", "Use the offline TinyASR pack", false)
+	mASRWhisper := mASR.AddSubMenuItemCheckbox("Local whisper.cpp", "Requires a WITH_WHISPER=1 build", false)
+	if !asr.WhisperEnabled {
+		mASRWhisper.Disable()
+	}
 	mASROpenAI := mASR.AddSubMenuItemCheckbox("OpenAI", "Use OpenAI audio transcriptions", false)
 	mASRGroq := mASR.AddSubMenuItemCheckbox("Groq", "Use Groq speech-to-text", false)
-	mASR.AddSubMenuItem("Changes apply immediately", "Saved provider settings are reloaded by the daemon").Disable()
+	mASR.AddSubMenuItem("Switch providers while idle", "Check marks show the active daemon settings").Disable()
 	mOpenAIKey := mASR.AddSubMenuItem("Set OpenAI API Key", "Store OpenAI API key in config")
 	mGroqKey := mASR.AddSubMenuItem("Set Groq API Key", "Store Groq API key in config")
-	applyASRProviderChecks(mASRLocal, mASROpenAI, mASRGroq)
 
 	systray.AddSeparator()
 	mDoctor := systray.AddMenuItem("Run Doctor", "Check system status")
@@ -92,26 +95,80 @@ func onReady() {
 	mRestart := systray.AddMenuItem("Restart Speak2Type", "Restart daemon and tray")
 	mStop := systray.AddMenuItem("Stop Speak2Type", "Stop daemon and tray")
 
-	client = ipc.NewClient(daemon.GetSocketPath())
+	client := ipc.NewClient(daemon.GetSocketPath())
+	providers := map[string]*systray.MenuItem{
+		asr.ProviderTinyASR: mASRTiny,
+		asr.ProviderWhisper: mASRWhisper,
+		asr.ProviderOpenAI:  mASROpenAI,
+		asr.ProviderGroq:    mASRGroq,
+	}
+	languages := map[string]*systray.MenuItem{"en": mEn, "uk": mUk, "ru": mRu, "auto": mAuto, "other": mOther}
+	profiles := map[string]*systray.MenuItem{"dictation": mDic, "commands": mCom}
+	var menuMu sync.Mutex
+	applySettings := func(info ipc.StateInfo) {
+		menuMu.Lock()
+		defer menuMu.Unlock()
+		checkSelection(providers, info.Provider)
+		lang := info.Language
+		if lang != "" && languages[lang] == nil {
+			lang = "other"
+		}
+		checkSelection(languages, lang)
+		checkSelection(profiles, info.Profile)
+	}
+	refreshSettings := func() error {
+		info, err := client.CallState("status", nil)
+		if err != nil {
+			applySettings(ipc.StateInfo{})
+			return err
+		}
+		applySettings(info)
+		return nil
+	}
 
-	// Reconnection & Listen Loop
+	// Only this goroutine owns the event connection. Commands use separate sockets.
 	go func() {
 		for {
-			cMu.Lock()
-			if !client.IsConnected() {
-				if err := client.Connect(); err == nil {
-					fmt.Println("🚀 Connected to Speak2Type daemon")
-					applySnapshot()
-					// Start listener in a fresh goroutine for this connection
-					go listenIPC(mEn, mUk, mRu, mAuto, mOther, mDic, mCom)
-				} else {
-					setOffline()
+			if err := client.Connect(); err == nil {
+				applySnapshot(client)
+				if err := refreshSettings(); err != nil {
+					showInfo(err.Error())
 				}
+				listenIPC(client, applySettings)
 			}
-			cMu.Unlock()
+			applySettings(ipc.StateInfo{})
+			setOffline()
 			time.Sleep(5 * time.Second)
 		}
 	}()
+
+	callIPC := func(cmd string, params any) {
+		if err := client.Call(cmd, params); err != nil {
+			showInfo(err.Error())
+		}
+	}
+	selectProvider := func(provider string) {
+		info, err := client.CallState("set_provider", map[string]string{"provider": provider})
+		if err != nil {
+			// Runtime changes can succeed even when saving the preference fails.
+			_ = refreshSettings()
+			showInfo("Could not confirm provider selection. " + err.Error())
+			return
+		}
+		applySettings(info)
+		if info.Provider != provider {
+			showInfo("The active provider is still " + info.Provider + ". Check the daemon's command-line options.")
+		}
+	}
+	editKey := func(provider, title string) {
+		if key := promptSecret(title); key != "" {
+			if err := saveASRAPIKey(client, provider, key); err != nil {
+				showInfo(err.Error())
+				return
+			}
+			showInfo("API key saved.")
+		}
+	}
 
 	// Command loop
 	go func() {
@@ -141,26 +198,18 @@ func onReady() {
 				callIPC("set_profile", map[string]string{"profile": "dictation"})
 			case <-mCom.ClickedCh:
 				callIPC("set_profile", map[string]string{"profile": "commands"})
-			case <-mASRLocal.ClickedCh:
-				if saveASRProvider("local") == nil {
-					applyASRProviderChecks(mASRLocal, mASROpenAI, mASRGroq)
-				}
+			case <-mASRTiny.ClickedCh:
+				selectProvider(asr.ProviderTinyASR)
+			case <-mASRWhisper.ClickedCh:
+				selectProvider(asr.ProviderWhisper)
 			case <-mASROpenAI.ClickedCh:
-				if saveASRProvider("openai") == nil {
-					applyASRProviderChecks(mASRLocal, mASROpenAI, mASRGroq)
-				}
+				selectProvider(asr.ProviderOpenAI)
 			case <-mASRGroq.ClickedCh:
-				if saveASRProvider("groq") == nil {
-					applyASRProviderChecks(mASRLocal, mASROpenAI, mASRGroq)
-				}
+				selectProvider(asr.ProviderGroq)
 			case <-mOpenAIKey.ClickedCh:
-				if key := promptSecret("OpenAI API Key"); key != "" {
-					_ = saveASRAPIKey("openai", key)
-				}
+				editKey(asr.ProviderOpenAI, "OpenAI API Key")
 			case <-mGroqKey.ClickedCh:
-				if key := promptSecret("Groq API Key"); key != "" {
-					_ = saveASRAPIKey("groq", key)
-				}
+				editKey(asr.ProviderGroq, "Groq API Key")
 			case <-mDoctor.ClickedCh:
 				openTerminal("speak2type doctor")
 			case <-mLogs.ClickedCh:
@@ -177,7 +226,17 @@ func onReady() {
 	}()
 }
 
-func listenIPC(mEn, mUk, mRu, mAuto, mOther, mDic, mCom *systray.MenuItem) {
+func checkSelection(items map[string]*systray.MenuItem, active string) {
+	for name, item := range items {
+		if name == active {
+			item.Check()
+		} else {
+			item.Uncheck()
+		}
+	}
+}
+
+func listenIPC(client *ipc.Client, applySettings func(ipc.StateInfo)) {
 	client.Listen(func(msg ipc.Message) {
 		switch msg.Event {
 		case "app_event":
@@ -188,61 +247,13 @@ func listenIPC(mEn, mUk, mRu, mAuto, mOther, mDic, mCom *systray.MenuItem) {
 		case "state":
 			var info ipc.StateInfo
 			if err := json.Unmarshal(msg.Data, &info); err == nil {
-				// Update language checkboxes
-				switch info.Language {
-				case "en":
-					mEn.Check()
-					mRu.Uncheck()
-					mUk.Uncheck()
-					mAuto.Uncheck()
-					mOther.Uncheck()
-				case "uk":
-					mUk.Check()
-					mEn.Uncheck()
-					mRu.Uncheck()
-					mAuto.Uncheck()
-					mOther.Uncheck()
-				case "ru":
-					mRu.Check()
-					mEn.Uncheck()
-					mUk.Uncheck()
-					mAuto.Uncheck()
-					mOther.Uncheck()
-
-				default:
-					if info.Language != "" && info.Language != "auto" {
-						mOther.Check()
-						mAuto.Uncheck()
-					} else {
-						mAuto.Check()
-						mOther.Uncheck()
-					}
-					mRu.Uncheck()
-					mEn.Uncheck()
-					mUk.Uncheck()
-				}
-				// Update profile checkboxes
-				if info.Profile == "commands" {
-					mCom.Check()
-					mDic.Uncheck()
-				} else {
-					mDic.Check()
-					mCom.Uncheck()
-				}
+				applySettings(info)
 			}
 		}
 	})
-	// If Listen returns, it means connection was lost
-	setOffline()
 }
 
-func callIPC(cmd string, params interface{}) {
-	cMu.Lock()
-	defer cMu.Unlock()
-	_ = client.Call(cmd, params)
-}
-
-func applySnapshot() {
+func applySnapshot(client *ipc.Client) {
 	raw, err := client.CallRaw("get_state", nil)
 	if err != nil {
 		setOffline()
@@ -259,20 +270,13 @@ func applySnapshot() {
 	} else {
 		currentState = event.StateIdle
 	}
-	if snap.Hotkey != "" {
-		currentHotkey = formatHotkey(snap.Hotkey)
-	} else {
-		if cfg, err := config.Load(); err == nil {
-			currentHotkey = formatHotkey(cfg.Session.Hotkey)
-		}
-	}
-	if snap.LastEventID > 0 {
-		lastEventID = snap.LastEventID
-	}
+	currentHotkey = formatHotkey(snap.Hotkey)
+	lastEventID = snap.LastEventID
 	stickyError = currentState == event.StateError
+	done := currentState == event.StateDone
 	stateMu.Unlock()
 
-	if currentState == event.StateDone {
+	if done {
 		scheduleDoneReset()
 	}
 	updateStatus()
@@ -408,83 +412,33 @@ func formatHotkey(value string) string {
 	return strings.ToUpper(value)
 }
 
-func saveASRProvider(provider string) error {
+func saveASRAPIKey(client *ipc.Client, provider, key string) error {
 	cfg, err := config.Load()
 	if err != nil {
 		return err
 	}
-	cfg.ASR.Provider = provider
 	switch provider {
-	case "openai":
-		if strings.TrimSpace(cfg.ASR.Model) == "" || strings.HasPrefix(cfg.ASR.Model, "whisper-") {
-			cfg.ASR.Model = "gpt-4o-mini-transcribe"
-		}
-		if cfg.ASR.APIKeyEnv == "" {
-			cfg.ASR.APIKeyEnv = "OPENAI_API_KEY"
-		}
-	case "groq":
-		if strings.TrimSpace(cfg.ASR.Model) == "" || strings.HasPrefix(cfg.ASR.Model, "gpt-") {
-			cfg.ASR.Model = "whisper-large-v3-turbo"
-		}
-		if cfg.ASR.APIKeyEnv == "" {
-			cfg.ASR.APIKeyEnv = "GROQ_API_KEY"
-		}
-	}
-	if err := cfg.Save(); err != nil {
-		return err
-	}
-	callIPC("reload_config", nil)
-	showInfo("ASR provider saved and reloaded.")
-	return nil
-}
-
-func saveASRAPIKey(provider, key string) error {
-	cfg, err := config.Load()
-	if err != nil {
-		return err
-	}
-	cfg.ASR.Provider = provider
-	key = strings.TrimSpace(key)
-	if provider == "openai" {
-		cfg.ASR.OpenAIAPIKey = key
-		cfg.ASR.APIKeyEnv = "OPENAI_API_KEY"
-		if strings.TrimSpace(cfg.ASR.Model) == "" || strings.HasPrefix(cfg.ASR.Model, "whisper-") {
-			cfg.ASR.Model = "gpt-4o-mini-transcribe"
-		}
-	} else if provider == "groq" {
-		cfg.ASR.GroqAPIKey = key
-		cfg.ASR.APIKeyEnv = "GROQ_API_KEY"
-		if strings.TrimSpace(cfg.ASR.Model) == "" || strings.HasPrefix(cfg.ASR.Model, "gpt-") {
-			cfg.ASR.Model = "whisper-large-v3-turbo"
-		}
-	}
-	if err := cfg.Save(); err != nil {
-		return err
-	}
-	callIPC("reload_config", nil)
-	showInfo("API key saved in config and reloaded.")
-	return nil
-}
-
-func applyASRProviderChecks(local, openai, groq *systray.MenuItem) {
-	provider := "local"
-	if cfg, err := config.Load(); err == nil {
-		provider = strings.ToLower(strings.TrimSpace(cfg.ASR.Provider))
-	}
-	if provider == "" {
-		provider = "local"
-	}
-	local.Uncheck()
-	openai.Uncheck()
-	groq.Uncheck()
-	switch provider {
-	case "openai":
-		openai.Check()
-	case "groq":
-		groq.Check()
+	case asr.ProviderOpenAI:
+		cfg.ASR.OpenAIAPIKey = strings.TrimSpace(key)
+	case asr.ProviderGroq:
+		cfg.ASR.GroqAPIKey = strings.TrimSpace(key)
 	default:
-		local.Check()
+		return fmt.Errorf("unsupported API key provider %q", provider)
 	}
+	if err := cfg.Save(); err != nil {
+		return err
+	}
+	info, err := client.CallState("status", nil)
+	if err != nil {
+		return fmt.Errorf("API key saved, but daemon status is unavailable: %w", err)
+	}
+	if info.Provider != provider {
+		return nil
+	}
+	if err := client.Call("reload_config", map[string]bool{"keys_only": true}); err != nil {
+		return fmt.Errorf("API key saved, but reload failed: %w", err)
+	}
+	return nil
 }
 
 func promptSecret(title string) string {
@@ -504,13 +458,14 @@ func promptSecret(title string) string {
 }
 
 func showInfo(message string) {
-	if runtime.GOOS != "linux" {
-		return
+	if runtime.GOOS == "linux" {
+		cmd := exec.Command("zenity", "--info", "--no-markup", "--text", message)
+		if err := cmd.Start(); err == nil {
+			go cmd.Wait()
+			return
+		}
 	}
-	if _, err := exec.LookPath("zenity"); err != nil {
-		return
-	}
-	_ = exec.Command("zenity", "--info", "--text", message).Start()
+	systray.SetTooltip("Speak2Type: " + message)
 }
 
 func openConfigPath() {

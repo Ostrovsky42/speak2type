@@ -17,5 +17,5 @@ ARCH="$(uname -m)"
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 OUT="$DIST_DIR/speak2type-${VERSION}-${OS}-${ARCH}.tar.gz"
 
-tar -C "$DIST_DIR" -czf "$OUT" speak2type lib models README.txt LICENSE THIRD_PARTY_LICENSES.md
+tar -C "$DIST_DIR" -czf "$OUT" speak2type lib models README.txt LICENSE LICENSE.tinyasr THIRD_PARTY_LICENSES.md
 echo "Release bundle created at $OUT"

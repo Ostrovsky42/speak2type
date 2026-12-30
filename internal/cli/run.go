@@ -4,11 +4,11 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"os/signal"
 	"strings"
 	"sync"
@@ -34,16 +34,16 @@ import (
 func RunSession(args []string) int {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	deviceIndex := fs.Int("device-index", -1, "capture device index")
-	lang := fs.String("lang", "ru", "ASR language")
+	lang := fs.String("lang", "ru", "ASR language (bundled TinyASR: auto, en, ru, uk)")
 	modelPath := fs.String("model", "models/silero_vad.onnx", "path to silero_vad.onnx")
-	asrModelPath := fs.String("asr-model", "", "path to local Whisper ggml model (overrides config asr.model_path)")
-	asrProvider := fs.String("asr-provider", "", "ASR provider: local, openai, or groq (overrides config asr.provider)")
+	asrModelPath := fs.String("asr-model", "", "path to a local TinyASR .tzf or Whisper GGML model (overrides config asr.model_path)")
+	asrProvider := fs.String("asr-provider", "", "ASR provider: tinyasr, whisper, local (legacy), openai, or groq (overrides config asr.provider)")
 	asrCloudModel := fs.String("asr-cloud-model", "", "cloud ASR model ID (overrides config asr.model)")
 	asrEndpoint := fs.String("asr-endpoint", "", "OpenAI-compatible transcription endpoint override")
 	asrAPIKeyEnv := fs.String("asr-api-key-env", "", "environment variable containing cloud ASR API key")
-	asrPrompt := fs.String("asr-prompt", "", "optional ASR context prompt for cloud providers")
+	asrPrompt := fs.String("asr-prompt", "", "optional TinyASR context terms or cloud ASR prompt")
 	asrResponseFormat := fs.String("asr-response-format", "", "cloud ASR response format: json or text")
-	asrTimeout := fs.Duration("asr-timeout", 0, "cloud ASR request timeout (e.g. 10s, overrides config asr.timeout_seconds)")
+	asrTimeout := fs.Duration("asr-timeout", 0, "ASR window timeout (e.g. 10s, overrides config asr.timeout_seconds)")
 	singleLogit := fs.Bool("single-logit", false, "treat VAD output as logit")
 	forceWayland := fs.Bool("force-wayland-inject", false, "allow text injection on Wayland (risky)")
 	noRestore := fs.Bool("no-restore", false, "don't restore clipboard after paste")
@@ -54,38 +54,29 @@ func RunSession(args []string) int {
 	settleDelay := fs.Int("settle-delay-ms", 150, "delay after clipboard write (ms) (default 150)")
 	daemon := fs.Bool("daemon", false, "run in background")
 	hotkey := fs.String("hotkey", "", "global hotkey (default from config, fallback f8)")
+	noHotkey := fs.Bool("no-hotkey", false, "skip global keyboard hooks, control recording via Enter or IPC")
 	logLevel := fs.String("log-level", "", "log level: debug, info, warn, error")
 	disableFocusGuard := fs.Bool("disable-focus-guard", false, "disable focus guard (allow pasting even if active window changed)")
 
 	var sigChan chan os.Signal
 	fs.Parse(args)
 
+	providerFlag := strings.ToLower(strings.TrimSpace(*asrProvider))
+	if strings.TrimSpace(*asrModelPath) != "" && (providerFlag == "openai" || providerFlag == "groq") {
+		fmt.Println("Use --asr-cloud-model with a cloud provider. --asr-model selects a local model.")
+		return 1
+	}
 	if IsDaemonRunning() {
 		fmt.Println("❌ speak2type is already running.")
 		return 1
 	}
 
 	if *daemon && os.Getenv("SPEAK2TYPE_DAEMON") != "1" {
-		fmt.Println("🚀 Spawning Speak2Type in background...")
-		logPath := GetLogPath()
-
-		cmd := exec.Command(os.Args[0], os.Args[1:]...)
-		cmd.Env = os.Environ()
-		cmd.Env = append(cmd.Env, "SPEAK2TYPE_DAEMON=1")
-
-		logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
-		if err == nil {
-			cmd.Stdout = logFile
-			cmd.Stderr = logFile
-		}
-
-		if err := cmd.Start(); err != nil {
-			fmt.Printf("❌ Failed to spawn daemon: %v\n", err)
+		if err := StartDaemonIfNeededWithArgs(args); err != nil {
+			fmt.Printf("❌ Failed to start daemon: %v\n", err)
 			return 1
 		}
-		fmt.Printf("✅ Daemon started with PID %d.\n", cmd.Process.Pid)
-		fmt.Printf("📝 Logs: %s\n", logPath)
-		fmt.Println("💡 Use './speak2type stop' to terminate.")
+		fmt.Printf("✅ Daemon ready. Logs: %s\n", GetLogPath())
 		return 0
 	}
 
@@ -121,6 +112,12 @@ func RunSession(args []string) int {
 	if cfgErr != nil {
 		log.Printf("config load failed: %v (using defaults)", cfgErr)
 		cfg = config.Default()
+	}
+
+	gateConfig, err := startupGateConfig(cfg.VAD)
+	if err != nil {
+		fmt.Printf("Invalid VAD configuration: %v\n", err)
+		return 1
 	}
 
 	var cfgValue atomic.Value
@@ -167,42 +164,13 @@ func RunSession(args []string) int {
 
 	hotkeyValue := strings.TrimSpace(*hotkey)
 	langOverride := flagPresent(args, "lang")
-	hotkeyOverride := hotkeyValue != ""
+	hotkeyOverride := *noHotkey || hotkeyValue != ""
 	if hotkeyValue == "" {
 		if cfg.Session.Hotkey != "" {
 			hotkeyValue = cfg.Session.Hotkey
 		} else {
 			hotkeyValue = "f8"
 		}
-	}
-	hotkeyDisplay := formatHotkey(hotkeyValue)
-
-	var applyConfig func(*config.Config) error
-	reloadConfig := func() error {
-		newCfg, err := config.Load()
-		if err != nil {
-			bus.Publish(event.Event{
-				Type:      event.TypeError,
-				Level:     event.LevelError,
-				State:     event.StateError,
-				ErrorCode: "config_load_failed",
-				Message:   err.Error(),
-				Hint:      "fix the config file or remove it to use defaults",
-			})
-			return err
-		}
-		cfgValue.Store(newCfg)
-		cfg = newCfg
-		if applyConfig != nil {
-			if err := applyConfig(newCfg); err != nil {
-				return err
-			}
-		}
-
-		if !hotkeyOverride && newCfg.Session.Hotkey != "" && newCfg.Session.Hotkey != hotkeyValue {
-			log.Printf("config hotkey changed to %q; restart required to apply", newCfg.Session.Hotkey)
-		}
-		return nil
 	}
 
 	fmt.Println("🎹 Speak2Type Session Orchestrator")
@@ -252,26 +220,12 @@ func RunSession(args []string) int {
 	}
 	defer vadSvc.Close()
 
-	gate := vad.NewGate(vad.DefaultGateConfig())
+	gate := vad.NewGate(gateConfig)
 
 	buildASRConfig := func(source *config.Config) asr.ASRConfig {
 		base := asr.DefaultConfig()
-		base.Provider = strings.TrimSpace(source.ASR.Provider)
-		if base.Provider == "" {
-			base.Provider = asr.DefaultConfig().Provider
-		}
-		if strings.TrimSpace(*asrProvider) != "" {
-			base.Provider = strings.TrimSpace(*asrProvider)
-		}
-
-		base.ModelPath = strings.TrimSpace(source.ASR.ModelPath)
-		if base.ModelPath == "" {
-			base.ModelPath = asr.DefaultConfig().ModelPath
-		}
-		if strings.TrimSpace(*asrModelPath) != "" {
-			base.ModelPath = strings.TrimSpace(*asrModelPath)
-		}
-
+		base.Provider, base.ModelPath = source.ASR.ResolveASR(*asrProvider, *asrModelPath)
+		base.VADPath = vadConfig.ModelPath
 		base.Model = strings.TrimSpace(source.ASR.Model)
 		if strings.TrimSpace(*asrCloudModel) != "" {
 			base.Model = strings.TrimSpace(*asrCloudModel)
@@ -319,7 +273,6 @@ func RunSession(args []string) int {
 
 	// 3. Init ASR
 	asrConfig := buildASRConfig(cfg)
-	effectiveLang := asrConfig.LanguageMode
 	fmt.Printf("Initializing ASR (%s)...\n", asrConfig.Provider)
 	asrSvc, err := asr.NewASRService(asrConfig)
 	if err != nil {
@@ -344,6 +297,8 @@ func RunSession(args []string) int {
 	// 5. Init Input Service
 	fmt.Println("Initializing Input Injector...")
 	inputConfig := input.Config{
+		DisableFocusGuard: *disableFocusGuard || cfg.Session.DisableFocusGuard,
+
 		Enabled:      true,
 		ForceWayland: *forceWayland,
 		DryRun:       *dryRun,
@@ -394,7 +349,9 @@ func RunSession(args []string) int {
 		Gate:   gate,
 		ASR:    asrSvc,
 		Merger: mergerSvc,
-		Input:  inputSvc,
+	}
+	if inputSvc != nil {
+		deps.Input = inputSvc
 	}
 
 	orchConfig := session.Config{
@@ -406,39 +363,75 @@ func RunSession(args []string) int {
 
 	orch := session.NewOrchestrator(orchConfig, deps)
 	orch.SetEventBus(bus)
-	orch.SetLanguage(effectiveLang)
+	orch.Start()
+	defer orch.Stop()
 
-	applyConfig = func(newCfg *config.Config) error {
-		nextASRConfig := buildASRConfig(newCfg)
-		currentASRConfig := asrSvc.Config()
-		currentProviderConfig := currentASRConfig
-		nextProviderConfig := nextASRConfig
-		currentProviderConfig.LanguageMode = ""
-		nextProviderConfig.LanguageMode = ""
-
-		if currentProviderConfig != nextProviderConfig {
-			if err := asrSvc.Reconfigure(nextASRConfig); err != nil {
-				log.Printf("ASR reconfigure failed: %v", err)
-				bus.Publish(event.Event{
-					Type:      event.TypeError,
-					Level:     event.LevelError,
-					State:     event.StateError,
-					ErrorCode: "asr_reconfigure_failed",
-					Message:   err.Error(),
-					Hint:      "check ASR provider settings, model path, API key, and network availability",
-				})
-				return err
+	// Serialize settings updates across independent IPC connections.
+	var settingsMu sync.Mutex
+	changeSettings := func(msg ipc.Message) (interface{}, error) {
+		settingsMu.Lock()
+		defer settingsMu.Unlock()
+		var params struct {
+			Provider string `json:"provider"`
+			Lang     string `json:"lang"`
+			KeysOnly bool   `json:"keys_only"`
+		}
+		if len(msg.Params) > 0 {
+			if err := json.Unmarshal(msg.Params, &params); err != nil {
+				return nil, err
 			}
-			log.Printf("ASR provider reconfigured: %s", nextASRConfig.Provider)
-			orch.SetLanguage(nextASRConfig.LanguageMode)
-			return nil
 		}
-
-		if nextASRConfig.LanguageMode != asrSvc.LanguageMode() {
-			asrSvc.SetLanguageMode(nextASRConfig.LanguageMode)
-			orch.SetLanguage(nextASRConfig.LanguageMode)
+		saved, err := config.Load()
+		if err != nil {
+			return nil, err
 		}
-		return nil
+		next := buildASRConfig(saved)
+		switch msg.Command {
+		case "set_provider":
+			switch params.Provider {
+			case asr.ProviderTinyASR, asr.ProviderWhisper, asr.ProviderOpenAI, asr.ProviderGroq:
+			default:
+				return nil, fmt.Errorf("unknown provider %q", params.Provider)
+			}
+			if strings.TrimSpace(*asrProvider) != "" || strings.TrimSpace(*asrModelPath) != "" {
+				return nil, fmt.Errorf("ASR provider is fixed by the command line, restart without --asr-provider or --asr-model to switch")
+			}
+			saved.ASR.SelectProvider(params.Provider)
+			next = buildASRConfig(saved)
+		case "set_lang":
+			lang := strings.TrimSpace(params.Lang)
+			if lang == "" {
+				return nil, fmt.Errorf("lang is required")
+			}
+			next = asrSvc.Config()
+			next.LanguageMode = lang
+			saved.ASR.LanguageMode = lang
+		case "reload_config":
+			if !params.KeysOnly && saved.VAD != cfg.VAD {
+				if _, err := startupGateConfig(saved.VAD); err != nil {
+					return nil, err
+				}
+				log.Print("VAD settings changed, restart required to apply")
+			}
+			if params.KeysOnly {
+				next = asrSvc.Config()
+				next.OpenAIAPIKey = saved.ASR.OpenAIAPIKey
+				next.GroqAPIKey = saved.ASR.GroqAPIKey
+			}
+		}
+		if err := orch.ConfigureASR(next); err != nil {
+			return nil, err
+		}
+		if msg.Command != "reload_config" {
+			if err := saved.Save(); err != nil {
+				return nil, fmt.Errorf("active provider is %s but preferences could not be saved: %w", next.Provider, err)
+			}
+		}
+		cfgValue.Store(saved)
+		if !hotkeyOverride && saved.Session.Hotkey != "" && saved.Session.Hotkey != hotkeyValue {
+			log.Printf("config hotkey changed to %q; restart required to apply", saved.Session.Hotkey)
+		}
+		return orch.GetIPCState(), nil
 	}
 
 	// 5. IPC Server
@@ -448,6 +441,8 @@ func RunSession(args []string) int {
 		switch msg.Command {
 		case "status":
 			return orch.GetIPCState(), nil
+		case "capture_stats":
+			return audioSvc.CaptureStats(), nil
 		case "get_state":
 			snap := bus.Snapshot()
 			return ipc.AppState{
@@ -457,7 +452,7 @@ func RunSession(args []string) int {
 			}, nil
 		case "toggle":
 			err := orch.Toggle()
-			if err != nil {
+			if err != nil && !errors.Is(err, session.ErrProcessing) {
 				bus.Publish(event.Event{
 					Type:      event.TypeError,
 					Level:     event.LevelError,
@@ -468,39 +463,11 @@ func RunSession(args []string) int {
 				})
 			}
 			return orch.GetIPCState(), err
-		case "reload_config":
-			if err := reloadConfig(); err != nil {
-				return nil, err
-			}
-			return map[string]string{"result": "reloaded"}, nil
+		case "set_provider", "set_lang", "reload_config":
+			return changeSettings(msg)
 		case "set_profile":
-			var p struct {
-				Profile string `json:"profile"`
-			}
-			if err := json.Unmarshal(msg.Params, &p); err == nil {
-				orch.SetProfile(session.ProfileType(p.Profile))
-			}
-			return orch.GetIPCState(), nil
-		case "set_lang":
-			var p struct {
-				Lang string `json:"lang"`
-			}
-			if err := json.Unmarshal(msg.Params, &p); err != nil {
+			if err := setSessionProfile(msg.Params, orch.SetProfile); err != nil {
 				return nil, err
-			}
-			lang := strings.TrimSpace(p.Lang)
-			if lang == "" {
-				return nil, fmt.Errorf("lang is required")
-			}
-			asrSvc.SetLanguageMode(lang)
-			orch.SetLanguage(lang)
-			cfgUpdate, ok := cfgValue.Load().(*config.Config)
-			if ok && cfgUpdate != nil {
-				cfgUpdate.ASR.LanguageMode = lang
-				if err := cfgUpdate.Save(); err != nil {
-					log.Printf("config save failed: %v", err)
-				}
-				cfgValue.Store(cfgUpdate)
 			}
 			return orch.GetIPCState(), nil
 		case "quit":
@@ -526,9 +493,6 @@ func RunSession(args []string) int {
 		defer cancelIPC()
 		defer ipcServer.Stop()
 	}
-
-	orch.Start()
-	defer orch.Stop()
 
 	// 7. UI Loop
 	fmt.Println("\n✅ System Ready.")
@@ -578,10 +542,10 @@ func RunSession(args []string) int {
 					state := orch.GetIPCState()
 					if isDaemon {
 						if ticks%10 == 0 {
-							fmt.Printf("⏳ Processing... elapsed=%s pending=%d\n", elapsed, state.PendingASR)
+							fmt.Printf("⏳ Processing... elapsed=%s %s\n", elapsed, formatProgress(state))
 						}
 					} else {
-						fmt.Printf("\r\033[K%s Processing... %s pending=%d", frames[ticks%len(frames)], elapsed, state.PendingASR)
+						fmt.Printf("\r\033[K%s Processing... %s %s", frames[ticks%len(frames)], elapsed, formatProgress(state))
 					}
 				}
 			}
@@ -601,15 +565,13 @@ func RunSession(args []string) int {
 				}
 				fmt.Printf("\n🔄 State -> %s\n", evt.State)
 			case session.EventFullText:
-				stopProcessingProgress()
 				if isDaemon {
-					fmt.Printf("\n📝 %s\n", evt.Text)
+					fmt.Printf("\nTranscription update (%d bytes)\n", len(evt.Text))
 				} else {
-					fmt.Printf("\r\033[K📝 %s", evt.Text)
+					fmt.Printf("\r\033[K📝 %s\n", evt.Text)
 				}
 			case session.EventError:
-				stopProcessingProgress()
-				if evt.Text != "" {
+				if !isDaemon && evt.Text != "" {
 					fmt.Printf("\n⚠️  Injection Blocked: %v (text: %q)\n", evt.Error, evt.Text)
 				} else {
 					fmt.Printf("\n❌ Error: %v\n", evt.Error)
@@ -619,59 +581,46 @@ func RunSession(args []string) int {
 	}()
 
 	// 8. Hotkey Listener (F8)
-	var toggleMu sync.Mutex
 	toggleFunc := func() {
-		toggleMu.Lock()
-		defer toggleMu.Unlock()
-
-		st := orch.GetIPCState()
-		switch st.State {
-		case "idle":
-			fmt.Println("\n▶️  [Hotkey] Starting Session...")
-			if err := orch.StartSession(session.ModeContinuous); err != nil {
-				fmt.Printf("Failed: %v\n", err)
-				bus.Publish(event.Event{
-					Type:      event.TypeError,
-					Level:     event.LevelError,
-					State:     event.StateError,
-					ErrorCode: "session_start_failed",
-					Message:   err.Error(),
-					Hint:      "wait for processing to finish or check audio device",
-				})
-			}
-		case "listening":
-			fmt.Println("\n⏹️  [Hotkey] Stopping Session...")
-			orch.StopSession()
-		case "processing":
-			if st.PendingASR > 0 {
-				fmt.Printf("\n⏳  [Hotkey] Still processing... (%d pending)\n", st.PendingASR)
-			} else {
-				fmt.Println("\n⏳  [Hotkey] Still processing... please wait")
-			}
+		err := orch.Toggle()
+		switch {
+		case errors.Is(err, session.ErrProcessing):
+			fmt.Printf("\n⏳  [Hotkey] Still processing... %s\n", formatProgress(orch.GetIPCState()))
+		case err != nil:
+			fmt.Printf("Failed: %v\n", err)
+			bus.Publish(event.Event{
+				Type:      event.TypeError,
+				Level:     event.LevelError,
+				State:     event.StateError,
+				ErrorCode: "session_start_failed",
+				Message:   err.Error(),
+				Hint:      "check microphone access and retry",
+			})
 		}
 	}
 
-	// Start listener in background
-	hl := NewHotkeyListener(hotkeyValue, toggleFunc)
-	if err := hl.Start(); err != nil {
-		fmt.Printf("⚠️  Hotkey disabled: %v\n", err)
-		bus.Publish(event.Event{
-			Type:      event.TypeError,
-			Level:     event.LevelError,
-			State:     event.StateError,
-			ErrorCode: "hotkey_disabled",
-			Message:   err.Error(),
-			Hint:      "use Enter in the terminal or fix hotkey configuration",
-		})
-	} else {
-		bus.Publish(event.Event{
-			Type:   event.TypeHotkeyRegistered,
-			Level:  event.LevelInfo,
-			State:  event.StateIdle,
-			Hotkey: hotkeyDisplay,
-		})
+	if !*noHotkey {
+		hl := NewHotkeyListener(hotkeyValue, toggleFunc)
+		if err := hl.Start(); err != nil {
+			fmt.Printf("⚠️  Hotkey disabled: %v\n", err)
+			bus.Publish(event.Event{
+				Type:      event.TypeError,
+				Level:     event.LevelError,
+				State:     event.StateError,
+				ErrorCode: "hotkey_disabled",
+				Message:   err.Error(),
+				Hint:      "use Enter in the terminal or fix hotkey configuration",
+			})
+		} else {
+			bus.Publish(event.Event{
+				Type:   event.TypeHotkeyRegistered,
+				Level:  event.LevelInfo,
+				State:  event.StateIdle,
+				Hotkey: formatHotkey(hotkeyValue),
+			})
+		}
+		defer hl.Stop()
 	}
-	defer hl.Stop()
 
 	if os.Getenv("SPEAK2TYPE_DAEMON") == "1" {
 		<-shutdownChan
@@ -703,6 +652,47 @@ func RunSession(args []string) int {
 			toggleFunc()
 		}
 	}
+}
+
+func startupGateConfig(cfg config.VADConfig) (vad.GateConfig, error) {
+	if !cfg.Enabled {
+		return vad.GateConfig{}, fmt.Errorf("vad.enabled=false is unsupported, Speak2Type requires Silero VAD")
+	}
+	if !(cfg.Threshold > 0 && cfg.Threshold <= 1) {
+		return vad.GateConfig{}, fmt.Errorf("vad.threshold must be greater than 0 and at most 1")
+	}
+	if cfg.MinSpeechDurationMS < 0 || cfg.MinSpeechDurationMS > 7000 {
+		return vad.GateConfig{}, fmt.Errorf("vad.min_speech_duration_ms must be between 0 and 7000")
+	}
+	if cfg.MinSilenceDurationMS < 0 || cfg.MinSilenceDurationMS > 7000 {
+		return vad.GateConfig{}, fmt.Errorf("vad.min_silence_duration_ms must be between 0 and 7000")
+	}
+	// Keep the usual 0.15 hysteresis gap, narrowing it for low thresholds.
+	return vad.GateConfig{
+		ThresholdStart:     cfg.Threshold,
+		ThresholdEnd:       max(cfg.Threshold-0.15, cfg.Threshold/2),
+		MinSpeechDuration:  time.Duration(cfg.MinSpeechDurationMS) * time.Millisecond,
+		MinSilenceDuration: time.Duration(cfg.MinSilenceDurationMS) * time.Millisecond,
+	}, nil
+}
+
+func setSessionProfile(raw json.RawMessage, set func(session.ProfileType) error) error {
+	var params struct {
+		Profile string `json:"profile"`
+	}
+	if err := json.Unmarshal(raw, &params); err != nil {
+		return fmt.Errorf("invalid set_profile parameters: %w", err)
+	}
+	profile := strings.TrimSpace(params.Profile)
+	if profile == "" {
+		return fmt.Errorf("profile is required")
+	}
+	return set(session.ProfileType(profile))
+}
+
+func formatProgress(state ipc.StateInfo) string {
+	return fmt.Sprintf("session_id=%d windows=%d/%d pending_asr=%d pending_input=%d",
+		state.SessionID, state.FinishedWindows, state.WindowCount, state.PendingASR, state.PendingInput)
 }
 
 func startLogSubscriber(bus *event.Bus, levelFn func() logging.Level) {
@@ -810,6 +800,15 @@ func formatEvent(evt event.Event) string {
 		"event=" + string(evt.Type),
 		"state=" + string(evt.State),
 		fmt.Sprintf("id=%d", evt.ID),
+	}
+	if evt.SessionID != 0 {
+		fields = append(fields, fmt.Sprintf("session_id=%d", evt.SessionID))
+	}
+	if evt.WindowID != 0 {
+		fields = append(fields, fmt.Sprintf("window_id=%d", evt.WindowID))
+	}
+	if evt.Outcome != "" {
+		fields = append(fields, "outcome="+evt.Outcome)
 	}
 	if evt.Hotkey != "" {
 		fields = append(fields, fmt.Sprintf("hotkey=%q", evt.Hotkey))

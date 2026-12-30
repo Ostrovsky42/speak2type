@@ -20,21 +20,16 @@ Running `speak2type` without arguments prints CLI usage/info. For daemon-only st
 
 ## 🎭 Operation Profiles
 
-Speak2Type features specialized behavior profiles to match your workflow.
+Select a profile while idle. Both profiles insert each complete speech window as soon as recognition finishes. They keep the microphone running until you stop. The thresholds count recorded audio even when the CPU or desktop is busy.
 
-### 🖋️ Dictation (Default)
-Optimized for writing long texts, emails, or articles.
-- **VAD**: Conservative (waits longer for you to finish).
-- **Silence Timeout**: 3.0 seconds.
-- **Text Stability**: High (waits for more context before "typing" words).
-- **Use case**: Writing this documentation.
+| Profile | Speech onset | Trailing silence | Start probability |
+| --- | ---: | ---: | ---: |
+| Dictation (default) | 300 ms | 500 ms | 0.50 |
+| Commands | 200 ms | 350 ms | 0.55 |
 
-### ⚡ Commands
-Optimized for fast system control and short snippets.
-- **VAD**: Aggressive (reacts instantly to pauses).
-- **Silence Timeout**: 1.5 seconds.
-- **Text Stability**: Fast (types words as soon as they are likely correct).
-- **Use case**: Terminal commands, IDE navigation, chat replies.
+The Dictation profile reads `vad.threshold`, `vad.min_speech_duration_ms` and `vad.min_silence_duration_ms` at startup. Restart to apply changes. Durations accept 0 to 7000 ms. The gate works on full 32 ms frames, so transitions round up to a frame boundary. Silero must be enabled.
+
+The editor captured at recording start stays the target through the last paste. While the status is Processing, pending recognition and input finish before a new recording can start. A failed input suspends automatic pasting for the remainder of that recording. If you see an error, verify the text before repeating a phrase. To check recognition without touching the clipboard, run `./bin/speak2type run --asr-provider tinyasr --dry-run` in the foreground.
 
 ---
 
@@ -59,15 +54,37 @@ Log level (run flag):
 speak2type run --log-level warn
 ```
 
-Local ASR model path (for example, a local large-v3-turbo GGML model):
+### Offline dictation
+
+TinyASR is the default provider. Run one command at a time and stop the previous session before switching.
+
 ```bash
-speak2type run --asr-provider local --asr-model models/ggml-large-v3-turbo-q5_0.bin
+speak2type run --asr-provider tinyasr --lang auto
+speak2type run --asr-provider tinyasr --lang ru --asr-prompt "PostgreSQL, Kubernetes, Speak2Type"
+speak2type run --asr-provider tinyasr --lang uk --asr-model models/en-ru-uk.tzf
 ```
 
-Cloud ASR providers:
+The default pack supports Russian (`ru`), Ukrainian (`uk`) and English (`en`). In `auto` mode, TinyLID selects one language for each audio window. If it guesses the wrong language for a short phrase, specify `--lang`. Use `--asr-prompt` to suggest names and technical terms to the local decoder. The terms are hints and may still be misrecognized.
+
+TinyASR uses an unpacked `.tzf` file. Specifying `--asr-model` alone selects a local engine even if a cloud provider is saved. A `.bin` selects Whisper. A `.tzf` selects TinyASR. To change providers from the tray, start without either `--asr-provider` or `--asr-model`. `--asr-model` selects the speech model, while `--model` selects the voice activity detector. The output is plain text with punctuation, without word timestamps or automatic paragraph breaks.
+
+### Upgrading from Whisper
+
+Run `make deps` and `make build` after updating. Existing configurations with `asr.provider` set to `local` and the former default `models/ggml-base.bin` now use TinyASR. A custom GGML path with `local` continues to select Whisper. To migrate a custom configuration, set `provider` to `tinyasr` and `model_path` to `models/en-ru-uk.tzf` as in the example below.
+
+To keep using Whisper, [build both engines](INSTALL.md#optional-whisper-build) and explicitly select `whisper`.
+
 ```bash
-OPENAI_API_KEY=... speak2type run --asr-provider openai --asr-cloud-model gpt-4o-mini-transcribe
-GROQ_API_KEY=... speak2type run --asr-provider groq --asr-cloud-model whisper-large-v3-turbo
+speak2type run --asr-provider whisper --asr-model models/ggml-base.bin --lang ru
+```
+
+### Cloud ASR providers
+
+Selecting OpenAI or Groq sends audio to that provider. A local recognition error never triggers an automatic cloud retry. Set `OPENAI_API_KEY` or `GROQ_API_KEY` in your shell before running the corresponding command.
+
+```bash
+speak2type run --asr-provider openai --asr-cloud-model gpt-4o-mini-transcribe
+speak2type run --asr-provider groq --asr-cloud-model whisper-large-v3-turbo
 ```
 
 Useful cloud flags:
@@ -75,7 +92,7 @@ Useful cloud flags:
 speak2type run --asr-provider groq --asr-timeout 10s --asr-prompt "Russian technical dictation"
 ```
 
-The tray menu can save the ASR provider and separate OpenAI/Groq API keys under `ASR Provider`. Keys saved from tray are stored as plaintext in `~/.config/speak2type/config.json`; changes are reloaded by the daemon immediately.
+The tray menu can save the ASR provider and separate OpenAI/Groq API keys under `ASR Provider`. Keys saved from tray are stored as plaintext in `~/.config/speak2type/config.json`. Saving a key leaves the active provider unchanged. Switch providers and languages only while idle. With `--asr-provider`, restart without that flag to allow tray selection.
 
 ---
 
@@ -94,8 +111,8 @@ Example:
     "hotkey": "f8"
   },
   "asr": {
-    "provider": "local",
-    "model_path": "models/ggml-base.bin",
+    "provider": "tinyasr",
+    "model_path": "models/en-ru-uk.tzf",
     "language_mode": "auto",
     "model": "",
     "openai_api_key": "",
@@ -153,3 +170,7 @@ If Speak2Type isn't responding:
 
 ---
 *Speak2Type — Speak, don't type.* 🎤✨
+
+## Ubuntu microphone and desktop check
+
+See the [Ubuntu field test](docs/ubuntu-check.ru.md) for a guided TinyASR microphone, window focus, clipboard and sustained dictation check. Run `/usr/bin/python3 scripts/ubuntu_check.py --minutes 10` after building with X11 hooks. Wayland uses microphone-only mode.

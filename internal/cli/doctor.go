@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/Ostrovsky42/speak2type/internal/asr"
 	"github.com/Ostrovsky42/speak2type/internal/audio"
 	"github.com/Ostrovsky42/speak2type/internal/vad"
 	"github.com/Ostrovsky42/speak2type/pkg/config"
@@ -18,9 +19,8 @@ import (
 
 // Checksums
 const (
-	MD5_SileroV5 = "302cb198a7bb0400c62b73db2942737f"
+	MD5_SileroV6 = "302cb198a7bb0400c62b73db2942737f"
 	MD5_SileroV4 = "03da8de2fec4108a089b39f1b4abefef"
-	MD5_GGMLBase = "335f34f382e396519b6359d32c786317"
 )
 
 // RunDoctor executes the diagnostics.
@@ -65,19 +65,13 @@ func RunDoctor() int {
 
 		// Clipboard check
 		printSection("2. Clipboard Access")
-		original, err := robotgo.ReadAll()
+		_, err := robotgo.ReadAll()
 		if err != nil {
 			printFail(fmt.Sprintf("Failed to read clipboard: %v", err))
 			failCount++
 		} else {
-			printOk("Clipboard READ works.")
-			err = robotgo.WriteAll(original)
-			if err != nil {
-				printFail(fmt.Sprintf("Failed to write clipboard: %v", err))
-				failCount++
-			} else {
-				printOk("Clipboard WRITE works.")
-			}
+			// Rewriting a text snapshot would discard other clipboard formats.
+			printOk("Clipboard read works. Write was not attempted.")
 		}
 
 	} else if goos == "darwin" {
@@ -96,19 +90,37 @@ func RunDoctor() int {
 
 	// 4. Models and ASR provider
 	printSection("4. Models / ASR Provider")
-	checkModel("Silero VAD v5", "models/silero_vad.onnx", MD5_SileroV5, &failCount)
+	checkModel("Silero VAD v6.2", "models/silero_vad.onnx", MD5_SileroV6, &failCount)
 	checkModel("Silero VAD v4 fallback", "models/silero_vad_v4.onnx", MD5_SileroV4, &failCount)
 
-	asrProvider, apiKey, apiKeyEnv := configuredASRProvider()
-	switch asrProvider {
-	case "", "local":
-		checkModel("Whisper GGML base", "models/ggml-base.bin", MD5_GGMLBase, &failCount)
+	cfg, err := config.Load()
+	if err != nil {
+		printFail(fmt.Sprintf("Load ASR config: %v", err))
+		failCount++
+		cfg = config.Default()
+	}
+	provider, path := cfg.ASR.ResolveASR("", "")
+	apiKey := strings.TrimSpace(cfg.ASR.APIKey)
+	apiKeyEnv := strings.TrimSpace(cfg.ASR.APIKeyEnv)
+	switch provider {
+	case asr.ProviderTinyASR, asr.ProviderWhisper:
+		local := asr.DefaultConfig()
+		local.Provider, local.ModelPath = provider, path
+		local.LanguageMode = cfg.ASR.LanguageMode
+		service, err := asr.NewASRService(local)
+		if err != nil {
+			printFail(fmt.Sprintf("%s: %v", provider, err))
+			failCount++
+		} else {
+			service.Stop()
+			printOk(fmt.Sprintf("%s loaded %s (language: %s)", provider, path, local.LanguageMode))
+		}
 	case "openai":
-		checkCloudASRProvider("OpenAI", apiKey, defaultString(apiKeyEnv, "OPENAI_API_KEY"), &failCount)
+		checkCloudASRProvider("OpenAI", defaultString(cfg.ASR.OpenAIAPIKey, apiKey), defaultString(apiKeyEnv, "OPENAI_API_KEY"), &failCount)
 	case "groq":
-		checkCloudASRProvider("Groq", apiKey, defaultString(apiKeyEnv, "GROQ_API_KEY"), &failCount)
+		checkCloudASRProvider("Groq", defaultString(cfg.ASR.GroqAPIKey, apiKey), defaultString(apiKeyEnv, "GROQ_API_KEY"), &failCount)
 	default:
-		printFail(fmt.Sprintf("Unsupported ASR provider in config: %s", asrProvider))
+		printFail(fmt.Sprintf("Unsupported ASR provider in config: %s", provider))
 		failCount++
 	}
 
@@ -149,30 +161,6 @@ func RunDoctor() int {
 }
 
 // Helpers
-
-func configuredASRProvider() (provider string, apiKey string, apiKeyEnv string) {
-	cfg, err := config.Load()
-	if err != nil {
-		printWarn(fmt.Sprintf("Failed to load config for ASR provider check: %v; assuming local", err))
-		return "local", "", ""
-	}
-	provider = strings.ToLower(strings.TrimSpace(cfg.ASR.Provider))
-	if provider == "" {
-		provider = "local"
-	}
-	apiKey = strings.TrimSpace(cfg.ASR.APIKey)
-	switch provider {
-	case "openai":
-		if key := strings.TrimSpace(cfg.ASR.OpenAIAPIKey); key != "" {
-			apiKey = key
-		}
-	case "groq":
-		if key := strings.TrimSpace(cfg.ASR.GroqAPIKey); key != "" {
-			apiKey = key
-		}
-	}
-	return provider, apiKey, strings.TrimSpace(cfg.ASR.APIKeyEnv)
-}
 
 func checkCloudASRProvider(name, apiKey, apiKeyEnv string, failCount *int) {
 	if strings.TrimSpace(apiKey) != "" {

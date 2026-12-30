@@ -217,10 +217,11 @@ func (p *cloudProvider) Transcribe(ctx context.Context, samples []float32) (stri
 	return parsed.Text, nil
 }
 
-func (p *cloudProvider) SetLanguageMode(lang string) {
+func (p *cloudProvider) SetLanguageMode(lang string) error {
 	p.mu.Lock()
 	p.language = lang
 	p.mu.Unlock()
+	return nil
 }
 
 func cloudErrorMessage(body []byte) string {

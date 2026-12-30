@@ -33,3 +33,7 @@ config.local.json
 
 # Scratch space
 /tmp
+
+# Ubuntu diagnostic reports and local test caches
+speak2type-report-*.zip
+__pycache__/

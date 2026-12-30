@@ -1,8 +1,6 @@
 package vad
 
-import (
-	"time"
-)
+import "time"
 
 // GateState represents the current state of the VAD gate.
 type GateState int
@@ -25,13 +23,11 @@ const (
 // It filters raw probability outputs to prevent rapid toggling and enforces
 // minimum duration constraints for speech and silence.
 type Gate struct {
-	config GateConfig
-
+	config         GateConfig
 	state          GateState
-	startTime      time.Time // When the current state started
-	lastTransition time.Time // When the last confirmed transition occurred
-	triggered      bool      // Tentative trigger state (before min duration)
-	triggerTime    time.Time // When the tentative trigger happened
+	sampleRate     int
+	pendingSamples int64 // Continuous evidence for the opposite state
+	pendingFrames  int   // Speech frames available to recover from pre-roll
 }
 
 // GateConfig defines parameters for the hysteresis gate.
@@ -52,87 +48,91 @@ func DefaultGateConfig() GateConfig {
 	}
 }
 
+// Config returns the current gate thresholds.
+func (g *Gate) Config() GateConfig {
+	return g.config
+}
+
+// SetConfig preserves confirmed speech but re-evaluates pending transitions
+// from scratch when thresholds change.
 func (g *Gate) SetConfig(config GateConfig) {
-	g.config = config
+	if g.config != config {
+		g.config = config
+		g.clearPending()
+	}
 }
 
 // NewGate creates a new VAD gate with the given configuration.
 func NewGate(config GateConfig) *Gate {
-	now := time.Now()
-	return &Gate{
-		config:         config,
-		state:          StateSilence,
-		startTime:      now,
-		lastTransition: now,
-	}
+	return &Gate{config: config}
 }
 
-// Process updates the gate state based on the current speech probability.
-// Returns the event (if any) and the current active state.
-//
-// active: true if speech is currently detected (stable state).
+// Process handles a default 32 ms Silero frame.
 func (g *Gate) Process(probability float32) (GateEvent, bool) {
-	now := time.Now()
-	event := EventNone
-
-	if g.state == StateSilence {
-		// Logic for transitioning Silence -> Speech
-		if probability >= g.config.ThresholdStart {
-			if !g.triggered {
-				// Potential start of speech
-				g.triggered = true
-				g.triggerTime = now
-			} else {
-				// Check if we've held the threshold long enough
-				duration := now.Sub(g.triggerTime)
-				if duration >= g.config.MinSpeechDuration {
-					// Confirm transition to Speech
-					g.state = StateSpeech
-					g.startTime = now
-					g.lastTransition = now
-					g.triggered = false
-					event = EventSpeechStart
-				}
-			}
-		} else {
-			// Signal dropped below threshold, reset trigger
-			g.triggered = false
-		}
-	} else {
-		// Logic for transitioning Speech -> Silence
-		if probability < g.config.ThresholdEnd {
-			if !g.triggered {
-				// Potential end of speech (start of silence)
-				g.triggered = true
-				g.triggerTime = now
-			} else {
-				// Check if we've held the low threshold long enough
-				duration := now.Sub(g.triggerTime)
-				if duration >= g.config.MinSilenceDuration {
-					// Confirm transition to Silence
-					g.state = StateSilence
-					g.startTime = now
-					g.lastTransition = now
-					g.triggered = false
-					event = EventSpeechEnd
-				}
-			}
-		} else {
-			// Signal is strong again, reset silence trigger
-			g.triggered = false
-		}
-	}
-
-	return event, g.state == StateSpeech
+	return g.ProcessFrame(probability, 512, 16000)
 }
 
-// Reset resets the gate state to Silence.
+// ProcessFrame uses the duration of captured audio, including this frame.
+// Scheduling delays and processing a backlog must not change the decision.
+func (g *Gate) ProcessFrame(probability float32, samples, sampleRate int) (GateEvent, bool) {
+	active := g.state == StateSpeech
+	if samples <= 0 || sampleRate <= 0 {
+		return EventNone, active
+	}
+	if g.sampleRate != sampleRate {
+		g.clearPending()
+		g.sampleRate = sampleRate
+	}
+
+	matches := probability >= g.config.ThresholdStart
+	minimum := g.config.MinSpeechDuration
+	if active {
+		matches = probability < g.config.ThresholdEnd
+		minimum = g.config.MinSilenceDuration
+	}
+	if !matches {
+		g.clearPending()
+		return EventNone, active
+	}
+
+	g.pendingSamples += int64(samples)
+	if !active {
+		g.pendingFrames++
+	}
+	if g.pendingSamples < minimumSamples(minimum, sampleRate) {
+		return EventNone, active
+	}
+
+	g.clearPending()
+	if active {
+		g.state = StateSilence
+		return EventSpeechEnd, false
+	}
+	g.state = StateSpeech
+	return EventSpeechStart, true
+}
+
+// Round up once for the entire threshold, never once per audio frame.
+func minimumSamples(duration time.Duration, rate int) int64 {
+	whole := int64(duration/time.Second) * int64(rate)
+	fraction := int64(duration%time.Second) * int64(rate)
+	return whole + (fraction+int64(time.Second)-1)/int64(time.Second)
+}
+
+func (g *Gate) clearPending() {
+	g.pendingSamples = 0
+	g.pendingFrames = 0
+}
+
+// Reset starts a new recording with no pending speech or silence.
 func (g *Gate) Reset() {
-	now := time.Now()
 	g.state = StateSilence
-	g.startTime = now
-	g.lastTransition = now
-	g.triggered = false
+	g.clearPending()
+}
+
+// PendingSpeechFrames counts the unconfirmed speech at the end of pre-roll.
+func (g *Gate) PendingSpeechFrames() int {
+	return g.pendingFrames
 }
 
 // CurrentState returns the current stable state.

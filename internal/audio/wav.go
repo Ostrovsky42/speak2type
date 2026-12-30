@@ -3,45 +3,54 @@ package audio
 import (
 	"encoding/binary"
 	"fmt"
-	"io"
 	"os"
 )
 
-// ReadWavFile is a minimal WAV reader for 16kHz Mono 16-bit PCM files.
-// Used primarily for regression testing and E2E validation.
+// ReadWavFile reads 16 kHz mono PCM16 WAV fixtures for regression tests.
 func ReadWavFile(path string) ([]float32, error) {
-	f, err := os.Open(path)
+	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
-
-	header := make([]byte, 44)
-	if _, err := io.ReadFull(f, header); err != nil {
-		return nil, fmt.Errorf("failed to read wav header: %w", err)
-	}
-
-	// Basic sanity check: "RIFF" and "WAVE"
-	if string(header[0:4]) != "RIFF" || string(header[8:12]) != "WAVE" {
+	if len(b) < 12 || string(b[:4]) != "RIFF" || string(b[8:12]) != "WAVE" {
 		return nil, fmt.Errorf("not a valid RIFF/WAVE file")
 	}
 
-	// Read PCM data
-	data, err := io.ReadAll(f)
-	if err != nil {
-		return nil, err
+	le := binary.LittleEndian
+	end := int64(le.Uint32(b[4:8])) + 8
+	if end < 12 || end > int64(len(b)) {
+		return nil, fmt.Errorf("invalid RIFF size")
 	}
 
-	// Convert 16-bit PCM (little endian) to float32
-	sampleCount := len(data) / 2
-	samples := make([]float32, sampleCount)
-	for i := 0; i < sampleCount; i++ {
-		bits := binary.LittleEndian.Uint16(data[i*2 : i*2+2])
-		// Convert to signed int16
-		val := int16(bits)
-		// Normalize to float32 [-1.0, 1.0]
-		samples[i] = float32(val) / 32768.0
+	// Metadata such as LIST can precede or follow the audio. Each chunk
+	// starts on a two-byte boundary, but its size excludes the padding.
+	haveFormat := false
+	for rest := b[12:end]; len(rest) >= 8; {
+		id := string(rest[:4])
+		size := int64(le.Uint32(rest[4:8]))
+		next := 8 + size + size%2
+		if next > int64(len(rest)) {
+			return nil, fmt.Errorf("truncated WAV chunk %q", id)
+		}
+		chunk := rest[8 : 8+size]
+		rest = rest[next:]
+		switch id {
+		case "fmt ":
+			if len(chunk) < 16 || le.Uint16(chunk) != 1 || le.Uint16(chunk[2:]) != 1 ||
+				le.Uint32(chunk[4:]) != 16000 || le.Uint16(chunk[12:]) != 2 || le.Uint16(chunk[14:]) != 16 {
+				return nil, fmt.Errorf("expected 16 kHz mono PCM16 WAV")
+			}
+			haveFormat = true
+		case "data":
+			if !haveFormat || size%2 != 0 {
+				return nil, fmt.Errorf("invalid WAV data or missing format")
+			}
+			samples := make([]float32, len(chunk)/2)
+			for i := range samples {
+				samples[i] = float32(int16(le.Uint16(chunk[2*i:]))) / 32768
+			}
+			return samples, nil
+		}
 	}
-
-	return samples, nil
+	return nil, fmt.Errorf("missing WAV data chunk")
 }

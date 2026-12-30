@@ -5,12 +5,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/Ostrovsky42/speak2type/internal/daemon"
+	"github.com/Ostrovsky42/speak2type/internal/ipc"
 )
 
 // GetXDGPath returns a path in XDG_RUNTIME_DIR or Fallback
@@ -39,10 +41,7 @@ func RunStop() int {
 		return 1
 	}
 
-	// Double check it's actually speak2type
-	// On Linux we can check /proc/<pid>/cmdline
-	cmdline, _ := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
-	if !strings.Contains(string(cmdline), "speak2type") {
+	if !isSpeak2TypeProcess(pid) {
 		fmt.Printf("⚠️  PID %d exists but doesn't look like Speak2Type. Clearing stale PID file.\n", pid)
 		os.Remove(pidPath)
 		return 1
@@ -181,7 +180,7 @@ func RunStopTray() int {
 
 	pidStr := strings.TrimSpace(string(data))
 	pid, err := strconv.Atoi(pidStr)
-	if err != nil {
+	if err != nil || !isSpeak2TypeProcess(pid) {
 		os.Remove(pidPath)
 		return 0
 	}
@@ -242,71 +241,40 @@ func RunRestart() int {
 	return 0
 }
 
-// IsDaemonRunning returns true if the daemon process is active and running.
-func IsDaemonRunning() bool {
-	pidPath := getPIDPath()
+// Match the executable name on both desktop platforms before using a saved PID.
+func isSpeak2TypeProcess(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	var path string
+	if runtime.GOOS == "darwin" {
+		name, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "comm=").Output()
+		if err != nil {
+			return false
+		}
+		path = strings.TrimSpace(string(name))
+	} else {
+		target, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
+		if err != nil {
+			return false
+		}
+		path = strings.TrimSuffix(target, " (deleted)")
+	}
+	exe, err := os.Executable()
+	return err == nil && filepath.Base(path) == filepath.Base(exe)
+}
+
+func processRunning(pidPath string) bool {
 	data, err := os.ReadFile(pidPath)
 	if err != nil {
 		return false
 	}
-
-	pidStr := strings.TrimSpace(string(data))
-	pid, err := strconv.Atoi(pidStr)
-	if err != nil {
-		return false
-	}
-
-	// Double check the process actually exists
-	process, err := os.FindProcess(pid)
-	if err != nil {
-		return false
-	}
-
-	// Signal 0 checks process existence / permissions
-	if err := process.Signal(syscall.Signal(0)); err != nil {
-		return false
-	}
-
-	// Check cmdline to avoid stale PID conflicts
-	cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
-	if err != nil {
-		return false
-	}
-	return strings.Contains(string(cmdline), "speak2type")
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	return err == nil && isSpeak2TypeProcess(pid)
 }
 
-// IsTrayRunning returns true if the tray process is active and running.
-func IsTrayRunning() bool {
-	pidPath := getTrayPIDPath()
-	data, err := os.ReadFile(pidPath)
-	if err != nil {
-		return false
-	}
-
-	pidStr := strings.TrimSpace(string(data))
-	pid, err := strconv.Atoi(pidStr)
-	if err != nil {
-		return false
-	}
-
-	// Double check the process actually exists
-	process, err := os.FindProcess(pid)
-	if err != nil {
-		return false
-	}
-
-	// Signal 0 checks process existence / permissions
-	if err := process.Signal(syscall.Signal(0)); err != nil {
-		return false
-	}
-
-	// Check cmdline to avoid stale PID conflicts
-	cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
-	if err != nil {
-		return false
-	}
-	return strings.Contains(string(cmdline), "speak2type")
-}
+func IsDaemonRunning() bool { return processRunning(getPIDPath()) }
+func IsTrayRunning() bool   { return processRunning(getTrayPIDPath()) }
 
 // StartDaemonIfNeeded checks if the daemon is running and, if not, starts it.
 func StartDaemonIfNeeded() error {
@@ -316,7 +284,10 @@ func StartDaemonIfNeeded() error {
 // StartDaemonIfNeededWithArgs starts the daemon with extra run flags when needed.
 func StartDaemonIfNeededWithArgs(args []string) error {
 	if IsDaemonRunning() {
-		return nil
+		if len(args) != 0 {
+			return fmt.Errorf("daemon already running: stop it before changing run flags")
+		}
+		return ipc.NewClient(GetSocketPath()).Call("ping", nil)
 	}
 
 	// Find the path to the current executable
@@ -356,14 +327,20 @@ func StartDaemonIfNeededWithArgs(args []string) error {
 		return fmt.Errorf("failed to spawn daemon: %w", err)
 	}
 
-	// Wait up to 3 seconds for the daemon socket to be initialized
-	socketPath := GetSocketPath()
-	for i := 0; i < 30; i++ {
-		if _, err := os.Stat(socketPath); err == nil {
-			break
+	// A stale socket or a failed model load must never trigger a second
+	// daemon launch with different (possibly cloud) settings.
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	client := ipc.NewClient(GetSocketPath())
+	for range 100 {
+		select {
+		case err := <-exited:
+			return fmt.Errorf("daemon exited before ready (%v), see %s", err, logPath)
+		case <-time.After(100 * time.Millisecond):
+			if client.Call("ping", nil) == nil {
+				return nil
+			}
 		}
-		time.Sleep(100 * time.Millisecond)
 	}
-
-	return nil
+	return fmt.Errorf("daemon did not become ready, see %s", logPath)
 }

@@ -2,6 +2,46 @@ package merger
 
 import "testing"
 
+func TestProcessFinalWindowPreservesIndependentSpeech(t *testing.T) {
+	for _, tc := range []struct{ name, first, second string }{
+		{"repetition", "Да.", "Да."},
+		{"shared prefix", "Я проверил отчёт.", "Я отправил письмо."},
+		{"shared boundary", "один два", "два три"},
+		{"formatting", "Абзац.\n\nНовый текст.", "Далі  буде."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := NewMergerService(DefaultConfig())
+			for _, phrase := range []string{tc.first, tc.second} {
+				if got := svc.ProcessFinalWindow(phrase); got != phrase {
+					t.Fatalf("committed %q, want %q", got, phrase)
+				}
+			}
+			if got := svc.Flush(); got != "" {
+				t.Fatalf("duplicate flush: %q", got)
+			}
+			if got, want := svc.GetCommitted(), tc.first+" "+tc.second; got != want {
+				t.Fatalf("GetCommitted() = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestProcessFinalWindowSilenceAndReset(t *testing.T) {
+	svc := NewMergerService(DefaultConfig())
+	svc.ProcessFinalWindow("Первая.")
+	svc.ProcessFinalWindow("Вторая.")
+	if got := svc.ProcessFinalWindow("  "); got != "" || svc.GetCommitted() != "Первая. Вторая." {
+		t.Fatalf("silence changed committed text: %q", svc.GetCommitted())
+	}
+	svc.Reset()
+	if got := svc.GetCommitted(); got != "" {
+		t.Fatalf("previous session retained: %q", got)
+	}
+	if got := svc.ProcessFinalWindow(" Новая. "); got != "Новая." {
+		t.Fatalf("first window after reset = %q", got)
+	}
+}
+
 func TestMergerProcessAndFlush(t *testing.T) {
 	svc := NewMergerService(DefaultConfig())
 

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/Ostrovsky42/speak2type/internal/version"
 )
@@ -42,15 +41,17 @@ type VADConfig struct {
 
 // ASRConfig defines Automatic Speech Recognition parameters.
 type ASRConfig struct {
-	Provider         string `json:"provider"`                 // "local", "openai", or "groq"
-	ModelPath        string `json:"model_path"`               // Path to local ggml model
+	Provider         string `json:"provider"`                 // tinyasr, whisper, local (legacy), openai, groq
+	ModelPath        string `json:"model_path"`               // Local .tzf or GGML model
+	TinyASRModelPath string `json:"tinyasr_model_path,omitempty"`
+	WhisperModelPath string `json:"whisper_model_path,omitempty"`
 	Model            string `json:"model"`                    // Cloud provider model ID
 	Endpoint         string `json:"endpoint"`                 // Optional OpenAI-compatible transcription endpoint override
 	APIKey           string `json:"api_key,omitempty"`        // Legacy fallback cloud API key stored in config
 	OpenAIAPIKey     string `json:"openai_api_key,omitempty"` // Optional OpenAI API key stored in config
 	GroqAPIKey       string `json:"groq_api_key,omitempty"`   // Optional Groq API key stored in config
 	APIKeyEnv        string `json:"api_key_env"`              // Environment variable containing the cloud API key
-	LanguageMode     string `json:"language_mode"`            // "auto", "ru", "en"
+	LanguageMode     string `json:"language_mode"`            // "auto", "ru", "en", "uk"
 	Prompt           string `json:"prompt"`                   // Optional ASR context prompt
 	ResponseFormat   string `json:"response_format"`          // "json" or "text" for cloud providers
 	TimeoutSeconds   int    `json:"timeout_seconds"`          // Cloud request timeout
@@ -109,8 +110,8 @@ func Default() *Config {
 			MinSilenceDurationMS: 500,
 		},
 		ASR: ASRConfig{
-			Provider:         "local",
-			ModelPath:        "models/ggml-base.bin",
+			Provider:         "tinyasr",
+			ModelPath:        TinyASRModel,
 			LanguageMode:     "auto",
 			ResponseFormat:   "json",
 			TimeoutSeconds:   30,
@@ -227,21 +228,21 @@ func (c *Config) Validate() error {
 	}
 
 	// ASR validation
-	provider := strings.ToLower(strings.TrimSpace(c.ASR.Provider))
-	validProviders := map[string]bool{"": true, "local": true, "openai": true, "groq": true}
+	provider, _ := c.ASR.ResolveASR("", "")
+	validProviders := map[string]bool{"tinyasr": true, "whisper": true, "openai": true, "groq": true}
 	if !validProviders[provider] {
-		return fmt.Errorf("invalid asr.provider: %s (must be local, openai, or groq)", c.ASR.Provider)
+		return fmt.Errorf("invalid asr.provider: %s (must be tinyasr, whisper, local, openai, or groq)", c.ASR.Provider)
 	}
-	if (provider == "" || provider == "local") && c.ASR.ModelPath == "" {
+	if (provider == "tinyasr" || provider == "whisper") && c.ASR.ModelPath == "" {
 		return fmt.Errorf("asr.model_path must not be empty for local ASR provider")
 	}
 	if c.ASR.TimeoutSeconds < 0 {
 		return fmt.Errorf("asr.timeout_seconds must be >= 0")
 	}
 
-	validLanguageModes := map[string]bool{"auto": true, "ru": true, "en": true}
+	validLanguageModes := map[string]bool{"auto": true, "ru": true, "en": true, "uk": true}
 	if !validLanguageModes[c.ASR.LanguageMode] {
-		return fmt.Errorf("invalid language_mode: %s (must be 'auto', 'ru', or 'en')", c.ASR.LanguageMode)
+		return fmt.Errorf("invalid language_mode: %s (must be 'auto', 'ru', 'en', or 'uk')", c.ASR.LanguageMode)
 	}
 
 	// Session validation

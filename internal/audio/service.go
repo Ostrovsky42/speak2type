@@ -38,8 +38,7 @@ type AudioService struct {
 	callbackHits atomic.Uint64
 
 	// Performance metrics
-	droppedFrames atomic.Uint64
-	totalFrames   atomic.Uint64
+	totalFrames atomic.Uint64
 }
 
 // AudioServiceConfig defines audio capture parameters
@@ -106,6 +105,11 @@ func (a *AudioService) Start() error {
 		return fmt.Errorf("audio service already started")
 	}
 
+	// A new recording must not inherit unread samples from a previous device.
+	a.ringBuffer.Reset()
+	a.callbackHits.Store(0)
+	a.totalFrames.Store(0)
+
 	// Configure capture device
 	deviceConfig := malgo.DefaultDeviceConfig(malgo.Capture)
 	deviceConfig.Capture.Format = a.config.Format
@@ -147,8 +151,8 @@ func (a *AudioService) Start() error {
 	}
 
 	a.device = device
-	a.isRecording.Store(true)
 	a.startTime = time.Now()
+	a.isRecording.Store(true)
 
 	return nil
 }
@@ -171,6 +175,18 @@ func (a *AudioService) Stop() error {
 
 	a.isRecording.Store(false)
 	return nil
+}
+
+// Drain consumes all unread samples after Stop, including a partial VAD frame.
+func (a *AudioService) Drain() []float32 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	if a.isRecording.Load() || a.ringBuffer == nil {
+		return nil
+	}
+	tail := make([]float32, a.ringBuffer.Available())
+	return tail[:a.ringBuffer.Read(tail)]
 }
 
 // Close releases all resources including malgo context.
@@ -231,12 +247,16 @@ func (a *AudioService) onAudioCallback(pInputSamples []byte, frameCount uint32, 
 	}
 
 	// Write to ring buffer (mutex-protected, but fast)
-	written := a.ringBuffer.Write(samples)
+	a.ringBuffer.Write(samples)
+}
 
-	// Track dropped frames
-	if written < len(samples) {
-		a.droppedFrames.Add(uint64(len(samples) - written))
+// OverwrittenSamples returns the number of unread mono samples overwritten
+// in this recording. A successful write may have evicted older samples.
+func (a *AudioService) OverwrittenSamples() uint64 {
+	if a == nil || a.ringBuffer == nil {
+		return 0
 	}
+	return a.ringBuffer.overflows.Load()
 }
 
 // Snapshot extracts recent audio samples from the buffer.
@@ -257,10 +277,37 @@ func (a *AudioService) SnapshotLatest(sampleCount int) []float32 {
 	return a.ringBuffer.SnapshotLatest(sampleCount)
 }
 
+// Available reports the number of unread samples without taking a snapshot.
+func (a *AudioService) Available() int {
+	return a.ringBuffer.Available()
+}
+
 // Read consumes samples from the buffer.
 // Returns number of samples read.
 func (a *AudioService) Read(out []float32) int {
 	return a.ringBuffer.Read(out)
+}
+
+// CaptureStats contains only numeric diagnostics for the current or last
+// recording. Stop preserves the counters and Drain consumes unread samples.
+type CaptureStats struct {
+	Frames        uint64 `json:"frames"`
+	Callbacks     uint64 `json:"callbacks"`
+	LostSamples   uint64 `json:"lost_samples"`
+	UnreadSamples int    `json:"unread_samples"`
+}
+
+// CaptureStats excludes a concurrent reset at Start. The callback still runs
+// independently, so the live counters are estimates until capture stops.
+func (a *AudioService) CaptureStats() CaptureStats {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return CaptureStats{
+		Frames:        a.totalFrames.Load(),
+		Callbacks:     a.callbackHits.Load(),
+		LostSamples:   a.OverwrittenSamples(),
+		UnreadSamples: a.Available(),
+	}
 }
 
 // IsRecording returns true if audio capture is active.
@@ -284,7 +331,7 @@ func (a *AudioService) GetStats() AudioServiceStats {
 		IsRecording:   a.isRecording.Load(),
 		CallbackHits:  a.callbackHits.Load(),
 		TotalFrames:   a.totalFrames.Load(),
-		DroppedFrames: a.droppedFrames.Load(),
+		DroppedFrames: a.OverwrittenSamples(),
 		BufferStats:   a.ringBuffer.GetStats(),
 	}
 

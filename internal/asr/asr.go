@@ -5,12 +5,16 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/Ostrovsky42/speak2type/pkg/config"
 )
 
 const (
-	ProviderLocal  = "local"
-	ProviderOpenAI = "openai"
-	ProviderGroq   = "groq"
+	ProviderTinyASR = "tinyasr"
+	ProviderWhisper = "whisper"
+	ProviderLocal   = "local"
+	ProviderOpenAI  = "openai"
+	ProviderGroq    = "groq"
 )
 
 // Provider is the common contract for speech recognition backends.
@@ -19,7 +23,7 @@ type Provider interface {
 }
 
 type languageSetter interface {
-	SetLanguageMode(lang string)
+	SetLanguageMode(lang string) error
 }
 
 type closeProvider interface {
@@ -30,13 +34,15 @@ type closeProvider interface {
 type ASRConfig struct {
 	Provider       string
 	ModelPath      string
+	VADPath        string
+	LIDPath        string
 	Model          string
 	Endpoint       string
 	APIKey         string
 	OpenAIAPIKey   string
 	GroqAPIKey     string
 	APIKeyEnv      string
-	LanguageMode   string // "auto", "ru", "en"
+	LanguageMode   string // "auto", "ru", "en", "uk"
 	Prompt         string
 	ResponseFormat string
 	Threads        int // Default: 4
@@ -47,8 +53,10 @@ type ASRConfig struct {
 // DefaultConfig returns a safe default configuration.
 func DefaultConfig() ASRConfig {
 	return ASRConfig{
-		Provider:       ProviderLocal,
-		ModelPath:      "models/ggml-base.bin",
+		Provider:       ProviderTinyASR,
+		ModelPath:      config.TinyASRModel,
+		VADPath:        "models/silero_vad.onnx",
+		LIDPath:        "models/tinylid.bin",
 		LanguageMode:   "auto",
 		ResponseFormat: "json",
 		Threads:        4,
@@ -58,8 +66,17 @@ func DefaultConfig() ASRConfig {
 }
 
 func newProvider(config ASRConfig) (Provider, error) {
-	switch normalizeProvider(config.Provider) {
-	case ProviderLocal:
+	path := strings.ToLower(config.ModelPath)
+	switch {
+	case config.Provider == ProviderWhisper && strings.HasSuffix(path, ".tzf"):
+		return nil, fmt.Errorf("whisper.cpp requires a GGML model, got %q", config.ModelPath)
+	case config.Provider == ProviderTinyASR && strings.HasSuffix(path, ".bin"):
+		return nil, fmt.Errorf("local TinyASR requires a .tzf pack, got %q", config.ModelPath)
+	}
+	switch config.Provider {
+	case ProviderTinyASR:
+		return newTinyASRProvider(config)
+	case ProviderWhisper:
 		return NewLocalProvider(config)
 	case ProviderOpenAI:
 		return NewOpenAIProvider(config)
@@ -70,10 +87,14 @@ func newProvider(config ASRConfig) (Provider, error) {
 	}
 }
 
-func normalizeProvider(provider string) string {
-	provider = strings.ToLower(strings.TrimSpace(provider))
-	if provider == "" {
-		return ProviderLocal
+func (c ASRConfig) normalized() ASRConfig {
+	c.Provider = strings.ToLower(strings.TrimSpace(c.Provider))
+	if c.Provider == "" || c.Provider == ProviderLocal || c.ModelPath == "" {
+		stored := config.ASRConfig{Provider: c.Provider, ModelPath: c.ModelPath}
+		c.Provider, c.ModelPath = stored.ResolveASR("", "")
 	}
-	return provider
+	if c.SampleRate == 0 {
+		c.SampleRate = 16000
+	}
+	return c
 }

@@ -17,7 +17,7 @@ func handleDefaultCommand() {
 }
 
 func handleRunCommand(args []string) {
-	if hasArg(args, "--daemon") {
+	if hasArg(args, "--daemon") || os.Getenv("SPEAK2TYPE_DAEMON") == "1" {
 		os.Exit(cli.RunSession(args))
 	}
 
@@ -33,7 +33,7 @@ func handleRunCommand(args []string) {
 	}
 
 	cmd := exec.Command(os.Args[0], "tray")
-	cmd.Env = os.Environ()
+	cmd.Env = append(os.Environ(), "SPEAK2TYPE_ATTACH_ONLY=1")
 	if err := cmd.Start(); err != nil {
 		fmt.Printf("❌ Failed to start tray in background: %v\n", err)
 		os.Exit(1)
@@ -49,9 +49,11 @@ func handleTrayCommand() {
 		os.Exit(0)
 	}
 
-	if err := cli.StartDaemonIfNeeded(); err != nil {
-		fmt.Printf("❌ Failed to start background daemon: %v\n", err)
-		os.Exit(1)
+	if os.Getenv("SPEAK2TYPE_ATTACH_ONLY") != "1" {
+		if err := cli.StartDaemonIfNeeded(); err != nil {
+			fmt.Printf("❌ Failed to start background daemon: %v\n", err)
+			os.Exit(1)
+		}
 	}
 	os.Exit(tray.RunTray())
 }

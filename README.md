@@ -5,9 +5,9 @@ Designed for Linux (X11-first) and macOS with platform-specific input backends.
 
 ## Features
 
-- **Robust VAD**: Silero VAD v5 (ONNX) with v4 fallback and state preservation.
-- **Hybrid ASR**: Local whisper.cpp by default, with optional OpenAI and Groq cloud transcription providers.
-- **Text Stability**: LCS-based merging for flicker-free streaming.
+- **Robust VAD**: Silero VAD v6.2 (ONNX) preserves state across capture frames.
+- **Offline dictation** with Telegram's TinyASR and local language detection for English, Russian and Ukrainian. You can also build with whisper.cpp or explicitly select OpenAI or Groq.
+- **Dictation** keeps repeated words and sentences in separate speech windows.
 - **Reliable Injection**: Clipboard-based text insertion with target-window capture and focus restore.
 - **Diagnostics**: Built-in `doctor` command for environment verification.
 
@@ -23,63 +23,67 @@ Designed for Linux (X11-first) and macOS with platform-specific input backends.
 - **Third-party licenses**: `THIRD_PARTY_LICENSES.md`
 
 
-## Models
+## Local speech recognition
 
-Model files and native libraries are intentionally not committed. After cloning, run:
+The default build uses [TinyASR](https://github.com/dkaraush/tinyasr). After setup, audio stays on your device unless you select a cloud provider. Speak2Type never switches to a cloud service on a local error.
 
-```bash
-make deps
-```
-
-This downloads checksum-pinned Silero VAD, Whisper GGML, ONNX Runtime, and whisper.cpp artifacts for local ASR. `speak2type run` expects the default VAD model at `models/silero_vad.onnx`; if it is missing, run `make deps`. Cloud ASR providers still use local VAD/audio capture, but do not need the local Whisper GGML model at runtime. Linux and macOS dependency downloads are supported; macOS currently builds the nohook path in CI.
+The bundled language pack covers `en`, `ru` and `uk`. TinyLID chooses one language per recognition window. For short commands, set the language explicitly with `--lang ru`, `--lang uk` or `--lang en`. Speak2Type pastes plain text with punctuation. It does not export word timestamps or run TinyPar for paragraph formatting.
 
 ## ⚡ Quick Start
 
 ### 1. Prerequisites
 
+- Install Go as specified in `go.mod` and [stable Rust with Cargo](https://rustup.rs/) supporting the 2024 edition. Source builds also need Git 2.34 or later for sparse checkout.
 - **Linux**: X11 is recommended for reliable text injection. Wayland key simulation remains experimental and is disabled by default unless `--force-wayland-inject` is used.
 - **macOS**: Microphone and Accessibility permissions are required for capture and text injection.
 
 **Install System Dependencies (Ubuntu/Debian):**
 ```bash
 sudo apt-get update
-sudo apt-get install -y build-essential cmake pkg-config libasound2-dev \
-    libx11-dev libxtst-dev libpng-dev
+sudo apt-get install -y build-essential pkg-config git curl gzip libasound2-dev \
+    libx11-dev libx11-xcb-dev libxtst-dev libpng-dev xclip
 ```
 
 ### 2. Setup & Build
 
-We use `make` for a unified workflow.
+Run these commands from the repository root. `make deps` downloads the models and ONNX Runtime and builds the native TinyASR library.
 
 ```bash
-# 1. Download pinned libraries (ONNX Runtime, Whisper.cpp) and models (Silero V5/V4, GGML Base)
 make deps
-
-# 2. Check your environment (Critical!)
-make doctor
-# Output should show "System check PASSED"
-
-# 3. Build binaries
 make build
+make doctor
 ```
 
 Binaries will be placed in `./bin/`.
 
 ### 3. Usage
 
-**✨ Blessed Path (Local ASR):**
+**Local dictation**
+
 ```bash
-./bin/speak2type run -device-index 0 -lang ru
+./bin/speak2type run --asr-provider tinyasr --lang ru
 ```
 
 In tray builds, `run` starts the background daemon and opens the tray UI. Running the binary without arguments prints CLI usage/info.
 
-**Cloud ASR Providers:**
+**Optional Whisper support**
+
+To keep both local engines available, install CMake and build with `WITH_WHISPER=1`. See [existing configuration files](USAGE.md#upgrading-from-whisper) for how the old `local` setting is handled.
+
 ```bash
-OPENAI_API_KEY=... ./bin/speak2type run --asr-provider openai --asr-cloud-model gpt-4o-mini-transcribe
-GROQ_API_KEY=... ./bin/speak2type run --asr-provider groq --asr-cloud-model whisper-large-v3-turbo
+make WITH_WHISPER=1 deps build
+./bin/speak2type run --asr-provider whisper --asr-model models/ggml-base.bin --lang ru
 ```
-The tray menu can also save provider settings plus separate OpenAI/Groq API keys under `ASR Provider`; changes are reloaded by the daemon immediately.
+
+**Cloud ASR providers**
+
+Set `OPENAI_API_KEY` or `GROQ_API_KEY` before running the corresponding command.
+
+```bash
+./bin/speak2type run --asr-provider openai --asr-cloud-model gpt-4o-mini-transcribe
+./bin/speak2type run --asr-provider groq --asr-cloud-model whisper-large-v3-turbo
+```
+The tray shows the active provider. Switch while idle. Saving a key does not enable cloud transcription. A provider selected on the command line stays fixed until restart.
 
 **Verify System:**
 ```bash
@@ -114,7 +118,6 @@ The tray menu can also save provider settings plus separate OpenAI/Groq API keys
 **Debug VAD (Silence Issue?):**
 ```bash
 ./scripts/run_vad.sh -device-index 0 -debug-rms
-# VAD v4 is the default and should trigger on speech.
 ```
 
 ---
@@ -138,7 +141,7 @@ The tray menu can also save provider settings plus separate OpenAI/Groq API keys
 - Ensure you ran `make deps`.
 
 ### `VAD always SILENCE`
-- We default to Silero VAD v5 (`models/silero_vad.onnx`) and keep v4 (`models/silero_vad_v4.onnx`) as a fallback.
+- Check that `models/silero_vad.onnx` is present. The legacy v4 file cannot be used as TinyASR’s internal VAD.
 - Provide more gain: `./scripts/run_vad.sh -gain 5.0`
 
 ---
@@ -148,11 +151,7 @@ The tray menu can also save provider settings plus separate OpenAI/Groq API keys
 **Run Tests:**
 ```bash
 make test
+make test-speech
 ```
 
-**Manual Build:**
-If you need to bypass make:
-```bash
-source scripts/setup_env.sh
-go build ./cmd/...
-```
+See [Architecture Notes](docs/architecture.md) for the native API and model sources.
