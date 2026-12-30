@@ -54,6 +54,7 @@ func RunSession(args []string) int {
 	settleDelay := fs.Int("settle-delay-ms", 150, "delay after clipboard write (ms) (default 150)")
 	daemon := fs.Bool("daemon", false, "run in background")
 	hotkey := fs.String("hotkey", "", "global hotkey (default from config, fallback f8)")
+	noHotkey := fs.Bool("no-hotkey", false, "skip global keyboard hooks, control recording via Enter or IPC")
 	logLevel := fs.String("log-level", "", "log level: debug, info, warn, error")
 	disableFocusGuard := fs.Bool("disable-focus-guard", false, "disable focus guard (allow pasting even if active window changed)")
 
@@ -163,7 +164,7 @@ func RunSession(args []string) int {
 
 	hotkeyValue := strings.TrimSpace(*hotkey)
 	langOverride := flagPresent(args, "lang")
-	hotkeyOverride := hotkeyValue != ""
+	hotkeyOverride := *noHotkey || hotkeyValue != ""
 	if hotkeyValue == "" {
 		if cfg.Session.Hotkey != "" {
 			hotkeyValue = cfg.Session.Hotkey
@@ -171,7 +172,6 @@ func RunSession(args []string) int {
 			hotkeyValue = "f8"
 		}
 	}
-	hotkeyDisplay := formatHotkey(hotkeyValue)
 
 	fmt.Println("🎹 Speak2Type Session Orchestrator")
 	fmt.Println("===============================")
@@ -441,6 +441,8 @@ func RunSession(args []string) int {
 		switch msg.Command {
 		case "status":
 			return orch.GetIPCState(), nil
+		case "capture_stats":
+			return audioSvc.CaptureStats(), nil
 		case "get_state":
 			snap := bus.Snapshot()
 			return ipc.AppState{
@@ -597,27 +599,28 @@ func RunSession(args []string) int {
 		}
 	}
 
-	// Start listener in background
-	hl := NewHotkeyListener(hotkeyValue, toggleFunc)
-	if err := hl.Start(); err != nil {
-		fmt.Printf("⚠️  Hotkey disabled: %v\n", err)
-		bus.Publish(event.Event{
-			Type:      event.TypeError,
-			Level:     event.LevelError,
-			State:     event.StateError,
-			ErrorCode: "hotkey_disabled",
-			Message:   err.Error(),
-			Hint:      "use Enter in the terminal or fix hotkey configuration",
-		})
-	} else {
-		bus.Publish(event.Event{
-			Type:   event.TypeHotkeyRegistered,
-			Level:  event.LevelInfo,
-			State:  event.StateIdle,
-			Hotkey: hotkeyDisplay,
-		})
+	if !*noHotkey {
+		hl := NewHotkeyListener(hotkeyValue, toggleFunc)
+		if err := hl.Start(); err != nil {
+			fmt.Printf("⚠️  Hotkey disabled: %v\n", err)
+			bus.Publish(event.Event{
+				Type:      event.TypeError,
+				Level:     event.LevelError,
+				State:     event.StateError,
+				ErrorCode: "hotkey_disabled",
+				Message:   err.Error(),
+				Hint:      "use Enter in the terminal or fix hotkey configuration",
+			})
+		} else {
+			bus.Publish(event.Event{
+				Type:   event.TypeHotkeyRegistered,
+				Level:  event.LevelInfo,
+				State:  event.StateIdle,
+				Hotkey: formatHotkey(hotkeyValue),
+			})
+		}
+		defer hl.Stop()
 	}
-	defer hl.Stop()
 
 	if os.Getenv("SPEAK2TYPE_DAEMON") == "1" {
 		<-shutdownChan

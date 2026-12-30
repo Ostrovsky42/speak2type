@@ -170,3 +170,7 @@ If Speak2Type isn't responding:
 
 ---
 *Speak2Type — Speak, don't type.* 🎤✨
+
+## Ubuntu microphone and desktop check
+
+See the [Ubuntu field test](docs/ubuntu-check.ru.md) for a guided TinyASR microphone, window focus, clipboard and sustained dictation check. Run `/usr/bin/python3 scripts/ubuntu_check.py --minutes 10` after building with X11 hooks. Wayland uses microphone-only mode.

@@ -288,6 +288,28 @@ func (a *AudioService) Read(out []float32) int {
 	return a.ringBuffer.Read(out)
 }
 
+// CaptureStats contains only numeric diagnostics for the current or last
+// recording. Stop preserves the counters and Drain consumes unread samples.
+type CaptureStats struct {
+	Frames        uint64 `json:"frames"`
+	Callbacks     uint64 `json:"callbacks"`
+	LostSamples   uint64 `json:"lost_samples"`
+	UnreadSamples int    `json:"unread_samples"`
+}
+
+// CaptureStats excludes a concurrent reset at Start. The callback still runs
+// independently, so the live counters are estimates until capture stops.
+func (a *AudioService) CaptureStats() CaptureStats {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return CaptureStats{
+		Frames:        a.totalFrames.Load(),
+		Callbacks:     a.callbackHits.Load(),
+		LostSamples:   a.OverwrittenSamples(),
+		UnreadSamples: a.Available(),
+	}
+}
+
 // IsRecording returns true if audio capture is active.
 func (a *AudioService) IsRecording() bool {
 	return a.isRecording.Load()

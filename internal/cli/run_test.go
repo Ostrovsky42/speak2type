@@ -8,12 +8,31 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Ostrovsky42/speak2type/internal/audio"
 	"github.com/Ostrovsky42/speak2type/internal/event"
 	"github.com/Ostrovsky42/speak2type/internal/ipc"
 	"github.com/Ostrovsky42/speak2type/internal/session"
 	"github.com/Ostrovsky42/speak2type/internal/vad"
 	"github.com/Ostrovsky42/speak2type/pkg/config"
 )
+
+func TestCaptureStatsIPCFields(t *testing.T) {
+	// A ready daemon must distinguish a silent device from an older build
+	// lacking the command, even when all four counters are zero.
+	for _, tc := range []struct {
+		stats audio.CaptureStats
+		want  string
+	}{
+		{audio.CaptureStats{}, `{"frames":0,"callbacks":0,"lost_samples":0,"unread_samples":0}`},
+		{audio.CaptureStats{Frames: 960, Callbacks: 2, LostSamples: 5, UnreadSamples: 443},
+			`{"frames":960,"callbacks":2,"lost_samples":5,"unread_samples":443}`},
+	} {
+		got, err := json.Marshal(tc.stats)
+		if err != nil || string(got) != tc.want {
+			t.Fatalf("capture_stats = %s, err=%v, want %s", got, err, tc.want)
+		}
+	}
+}
 
 func TestStartupGateConfig(t *testing.T) {
 	cfg := config.Default()
