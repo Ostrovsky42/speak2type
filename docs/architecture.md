@@ -5,9 +5,9 @@
 1. The capture pipeline runs Silero VAD through ONNX Runtime. Its gate sends speech windows to the ASR service as 16 kHz mono float32 PCM.
 2. In `auto` mode, TinyLID selects one language for the window from the languages available in the loaded pack. A fixed `--lang` skips detection. The default pack supports `en`, `ru` and `uk`.
 3. The Go provider calls the [TinyASR C API](https://github.com/dkaraush/tinyasr/blob/c2e03f26442ab2e4b9e14c3919a85eede2f86d84/include/tinyasr.h) through cgo. It uses the full-context file decoder for each window and passes `--asr-prompt` as context for recognition. TinyASR also reads `models/silero_vad.onnx` for its internal speech detector. The legacy v4 capture model is incompatible with this decoder.
-4. The provider joins the returned words using the decoder's spacing flags and sends plain text to the existing LCS merger. The merger stabilizes overlapping results before clipboard injection. The current integration omits word timestamps and TinyPar paragraph formatting.
+4. The provider joins words using decoder spacing flags. Each disjoint window is final. The merger holds the latest window until the next result or stop and preserves intentional repetitions. Only rolling hypotheses may use overlap correction. The current integration omits word timestamps and TinyPar paragraph formatting.
 
-The default build includes TinyASR. The optional `WITH_WHISPER=1` build adds whisper.cpp through its Go bindings. Both use the same ASR service interface. OpenAI and Groq require explicit provider selection. Local errors never trigger a cloud retry.
+The default build includes TinyASR. The optional `WITH_WHISPER=1` build adds whisper.cpp through its Go bindings. Both use the same ASR service interface. OpenAI and Groq require explicit provider selection. Local errors never trigger a cloud retry. Provider and language changes take the recording lock and require idle state with no pending recognition. The tray reads the active provider from the daemon.
 
 ## Model provenance
 

@@ -177,33 +177,6 @@ func RunSession(args []string) int {
 	}
 	hotkeyDisplay := formatHotkey(hotkeyValue)
 
-	var applyConfig func(*config.Config) error
-	reloadConfig := func() error {
-		newCfg, err := config.Load()
-		if err != nil {
-			bus.Publish(event.Event{
-				Type:      event.TypeError,
-				Level:     event.LevelError,
-				State:     event.StateError,
-				ErrorCode: "config_load_failed",
-				Message:   err.Error(),
-				Hint:      "fix the config file or remove it to use defaults",
-			})
-			return err
-		}
-		if applyConfig != nil {
-			if err := applyConfig(newCfg); err != nil {
-				return err
-			}
-		}
-
-		cfgValue.Store(newCfg)
-		if !hotkeyOverride && newCfg.Session.Hotkey != "" && newCfg.Session.Hotkey != hotkeyValue {
-			log.Printf("config hotkey changed to %q; restart required to apply", newCfg.Session.Hotkey)
-		}
-		return nil
-	}
-
 	fmt.Println("🎹 Speak2Type Session Orchestrator")
 	fmt.Println("===============================")
 
@@ -304,7 +277,6 @@ func RunSession(args []string) int {
 
 	// 3. Init ASR
 	asrConfig := buildASRConfig(cfg)
-	effectiveLang := asrConfig.LanguageMode
 	fmt.Printf("Initializing ASR (%s)...\n", asrConfig.Provider)
 	asrSvc, err := asr.NewASRService(asrConfig)
 	if err != nil {
@@ -391,41 +363,69 @@ func RunSession(args []string) int {
 
 	orch := session.NewOrchestrator(orchConfig, deps)
 	orch.SetEventBus(bus)
-	orch.SetLanguage(effectiveLang)
+	orch.Start()
+	defer orch.Stop()
 
-	applyConfig = func(newCfg *config.Config) error {
-		nextASRConfig := buildASRConfig(newCfg)
-		currentASRConfig := asrSvc.Config()
-		currentProviderConfig := currentASRConfig
-		nextProviderConfig := nextASRConfig
-		currentProviderConfig.LanguageMode = ""
-		nextProviderConfig.LanguageMode = ""
-
-		if currentProviderConfig != nextProviderConfig {
-			if err := asrSvc.Reconfigure(nextASRConfig); err != nil {
-				log.Printf("ASR reconfigure failed: %v", err)
-				bus.Publish(event.Event{
-					Type:      event.TypeError,
-					Level:     event.LevelError,
-					State:     event.StateError,
-					ErrorCode: "asr_reconfigure_failed",
-					Message:   err.Error(),
-					Hint:      "check ASR provider settings, model path, API key, and network availability",
-				})
-				return err
-			}
-			log.Printf("ASR provider reconfigured: %s", nextASRConfig.Provider)
-			orch.SetLanguage(nextASRConfig.LanguageMode)
-			return nil
+	// Serialize settings updates across independent IPC connections.
+	var settingsMu sync.Mutex
+	changeSettings := func(msg ipc.Message) (interface{}, error) {
+		settingsMu.Lock()
+		defer settingsMu.Unlock()
+		var params struct {
+			Provider string `json:"provider"`
+			Lang     string `json:"lang"`
+			KeysOnly bool   `json:"keys_only"`
 		}
-
-		if nextASRConfig.LanguageMode != asrSvc.LanguageMode() {
-			if err := asrSvc.SetLanguageMode(nextASRConfig.LanguageMode); err != nil {
-				return err
+		if len(msg.Params) > 0 {
+			if err := json.Unmarshal(msg.Params, &params); err != nil {
+				return nil, err
 			}
-			orch.SetLanguage(nextASRConfig.LanguageMode)
 		}
-		return nil
+		saved, err := config.Load()
+		if err != nil {
+			return nil, err
+		}
+		next := buildASRConfig(saved)
+		switch msg.Command {
+		case "set_provider":
+			switch params.Provider {
+			case asr.ProviderTinyASR, asr.ProviderWhisper, asr.ProviderOpenAI, asr.ProviderGroq:
+			default:
+				return nil, fmt.Errorf("unknown provider %q", params.Provider)
+			}
+			if strings.TrimSpace(*asrProvider) != "" {
+				return nil, fmt.Errorf("ASR provider is fixed by --asr-provider, restart without that flag to switch")
+			}
+			saved.ASR.SelectProvider(params.Provider)
+			next = buildASRConfig(saved)
+		case "set_lang":
+			lang := strings.TrimSpace(params.Lang)
+			if lang == "" {
+				return nil, fmt.Errorf("lang is required")
+			}
+			next = asrSvc.Config()
+			next.LanguageMode = lang
+			saved.ASR.LanguageMode = lang
+		case "reload_config":
+			if params.KeysOnly {
+				next = asrSvc.Config()
+				next.OpenAIAPIKey = saved.ASR.OpenAIAPIKey
+				next.GroqAPIKey = saved.ASR.GroqAPIKey
+			}
+		}
+		if err := orch.ConfigureASR(next); err != nil {
+			return nil, err
+		}
+		if msg.Command != "reload_config" {
+			if err := saved.Save(); err != nil {
+				return nil, fmt.Errorf("active provider is %s but preferences could not be saved: %w", next.Provider, err)
+			}
+		}
+		cfgValue.Store(saved)
+		if !hotkeyOverride && saved.Session.Hotkey != "" && saved.Session.Hotkey != hotkeyValue {
+			log.Printf("config hotkey changed to %q; restart required to apply", saved.Session.Hotkey)
+		}
+		return orch.GetIPCState(), nil
 	}
 
 	// 5. IPC Server
@@ -455,42 +455,14 @@ func RunSession(args []string) int {
 				})
 			}
 			return orch.GetIPCState(), err
-		case "reload_config":
-			if err := reloadConfig(); err != nil {
-				return nil, err
-			}
-			return map[string]string{"result": "reloaded"}, nil
+		case "set_provider", "set_lang", "reload_config":
+			return changeSettings(msg)
 		case "set_profile":
 			var p struct {
 				Profile string `json:"profile"`
 			}
 			if err := json.Unmarshal(msg.Params, &p); err == nil {
 				orch.SetProfile(session.ProfileType(p.Profile))
-			}
-			return orch.GetIPCState(), nil
-		case "set_lang":
-			var p struct {
-				Lang string `json:"lang"`
-			}
-			if err := json.Unmarshal(msg.Params, &p); err != nil {
-				return nil, err
-			}
-			lang := strings.TrimSpace(p.Lang)
-			if lang == "" {
-				return nil, fmt.Errorf("lang is required")
-			}
-			if err := asrSvc.SetLanguageMode(lang); err != nil {
-				return nil, err
-			}
-			orch.SetLanguage(lang)
-			current, ok := cfgValue.Load().(*config.Config)
-			if ok && current != nil {
-				cfgUpdate := *current
-				cfgUpdate.ASR.LanguageMode = lang
-				if err := cfgUpdate.Save(); err != nil {
-					log.Printf("config save failed: %v", err)
-				}
-				cfgValue.Store(&cfgUpdate)
 			}
 			return orch.GetIPCState(), nil
 		case "quit":
@@ -516,9 +488,6 @@ func RunSession(args []string) int {
 		defer cancelIPC()
 		defer ipcServer.Stop()
 	}
-
-	orch.Start()
-	defer orch.Stop()
 
 	// 7. UI Loop
 	fmt.Println("\n✅ System Ready.")

@@ -60,11 +60,11 @@ type Orchestrator struct {
 
 	state   State
 	mode    Mode
-	lang    string
 	profile ProfileConfig
 
 	events chan Event
 	stop   chan struct{} // Signal to stop the main loop
+	worker sync.WaitGroup
 
 	ipc *ipc.Server
 	bus event.Publisher
@@ -111,12 +111,13 @@ func (o *Orchestrator) Events() <-chan Event {
 
 // Start launches the coordination loop.
 func (o *Orchestrator) Start() {
-	go o.loop()
+	o.worker.Go(o.loop)
 }
 
 // Stop shuts down the orchestrator.
 func (o *Orchestrator) Stop() {
 	close(o.stop)
+	o.worker.Wait()
 }
 
 // SetIPC registers an IPC server for broadcasting state
@@ -147,15 +148,31 @@ func (o *Orchestrator) SetProfile(t ProfileType) {
 	}
 }
 
-// SetLanguage updates the current ASR language and broadcasts state.
-func (o *Orchestrator) SetLanguage(lang string) {
+// ConfigureASR keeps every recording, including its queued windows, with
+// one provider. StartSession takes the same lock, so it cannot race the swap.
+func (o *Orchestrator) ConfigureASR(next asr.ASRConfig) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 
-	o.lang = lang
+	if o.state != StateIdle || o.pendingASR != 0 {
+		return fmt.Errorf("finish dictation before changing ASR settings")
+	}
+	current := o.deps.ASR.Config()
+	previousLang := current.LanguageMode
+	current.LanguageMode = next.LanguageMode
+	if current != next {
+		if err := o.deps.ASR.Reconfigure(next); err != nil {
+			return err
+		}
+	} else if previousLang != next.LanguageMode {
+		if err := o.deps.ASR.SetLanguageMode(next.LanguageMode); err != nil {
+			return err
+		}
+	}
 	if o.ipc != nil {
 		o.ipc.Broadcast("state", o.getIPCStateLocked())
 	}
+	return nil
 }
 
 // GetIPCState returns the current state in IPC format
@@ -178,10 +195,15 @@ func (o *Orchestrator) getIPCStateLocked() ipc.StateInfo {
 		stateStr = "unknown"
 	}
 
+	var active asr.ASRConfig
+	if o.deps.ASR != nil {
+		active = o.deps.ASR.Config()
+	}
 	return ipc.StateInfo{
 		State:       stateStr,
 		Recording:   o.state == StateListening,
-		Language:    o.lang,
+		Language:    active.LanguageMode,
+		Provider:    active.Provider,
 		Profile:     string(o.profile.Name),
 		PendingASR:  o.pendingASR,
 		FocusWindow: o.focusWindow,
@@ -216,6 +238,9 @@ func (o *Orchestrator) StartSession(mode Mode) error {
 	}
 
 	// Reset components
+	if err := o.deps.VAD.ResetState(); err != nil {
+		return fmt.Errorf("reset VAD for new recording: %w", err)
+	}
 	o.deps.Gate.Reset()
 	o.deps.Merger.Reset()
 	o.speechBuffer = nil
@@ -271,6 +296,7 @@ func (o *Orchestrator) StopSession() {
 	// Keep the transition and final submissions atomic with respect to result
 	// accounting. A fast result must not finish the session before the tail is queued.
 	_ = o.deps.Audio.Stop()
+	o.appendCaptureTailLocked(o.deps.Audio.Drain())
 	o.flushAudioLocked()
 	if !o.submittedAudio {
 		o.flushSessionAudioFallbackLocked()
@@ -280,6 +306,21 @@ func (o *Orchestrator) StopSession() {
 
 	if done {
 		o.finishProcessing()
+	}
+}
+
+// appendCaptureTailLocked routes unread samples from the stopped device once.
+// A blocked paste can leave more than one full frame waiting in the ring.
+func (o *Orchestrator) appendCaptureTailLocked(tail []float32) {
+	switch {
+	case o.isSpeaking || len(o.speechBuffer) > 0:
+		o.speechBuffer = append(o.speechBuffer, tail...)
+	case !o.submittedAudio:
+		o.appendSessionAudioLocked(tail)
+	case len(tail) >= o.effectiveSampleRate()/4:
+		// After an earlier utterance, keep only the new backlog and apply
+		// the same minimum as the session fallback to avoid tiny silent jobs.
+		o.speechBuffer = tail
 	}
 }
 
@@ -370,39 +411,36 @@ func (o *Orchestrator) loop() {
 			}
 
 		case <-ticker.C:
+			// Keep one frame, including recurrent VAD and gate state, atomic
+			// with respect to stop, restart and profile changes.
 			o.mu.Lock()
 			if o.state != StateListening {
 				o.mu.Unlock()
 				continue
 			}
-			o.mu.Unlock()
 
 			stats := o.deps.Audio.GetStats()
 			if stats.BufferStats.Available < o.conf.ChunkSize {
+				o.mu.Unlock()
 				continue
 			}
 
 			n := o.deps.Audio.Read(chunk)
 			if n < o.conf.ChunkSize {
+				o.mu.Unlock()
 				continue
 			}
 
 			chunkCopy := make([]float32, len(chunk))
 			copy(chunkCopy, chunk)
 
-			// Run VAD (avoid holding orchestrator lock; ONNX can stall)
 			prob, err := o.deps.VAD.Process(chunk)
 			if err != nil {
+				o.mu.Unlock()
 				continue
 			}
 
 			_, active := o.deps.Gate.Process(prob)
-
-			o.mu.Lock()
-			if o.state != StateListening {
-				o.mu.Unlock()
-				continue
-			}
 			o.appendSessionAudioLocked(chunkCopy)
 
 			if active {

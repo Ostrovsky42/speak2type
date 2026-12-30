@@ -83,7 +83,7 @@ Set `OPENAI_API_KEY` or `GROQ_API_KEY` in your shell for the chosen provider.
 ./bin/speak2type run --asr-provider groq --asr-cloud-model whisper-large-v3-turbo
 ```
 
-Use `--asr-api-key-env CUSTOM_ENV` if your key is stored under a different environment variable. In tray builds, provider and API key changes under `ASR Provider` are reloaded by the daemon immediately.
+Use `--asr-api-key-env CUSTOM_ENV` if your key is stored under a different environment variable. In tray builds, use `ASR Provider` while idle. Saving a key and selecting a provider are separate actions.
 
 ## Install as a User Service (systemd)
 

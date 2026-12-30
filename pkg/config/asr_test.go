@@ -33,3 +33,20 @@ func TestUkrainianConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSelectProvider(t *testing.T) {
+	cfg := Default().ASR
+	cfg.SelectProvider("groq")
+	cfg.SelectProvider("tinyasr")
+	if cfg.Provider != "tinyasr" || cfg.ModelPath != TinyASRModel {
+		t.Fatal("failed to return to the offline model")
+	}
+	cfg.SelectProvider("openai")
+	if cfg.APIKeyEnv != "OPENAI_API_KEY" || cfg.Model != "gpt-4o-mini-transcribe" {
+		t.Fatal("unexpected OpenAI provider defaults")
+	}
+	cfg.SelectProvider("groq")
+	if cfg.APIKeyEnv != "GROQ_API_KEY" || cfg.Model != "whisper-large-v3-turbo" {
+		t.Fatal("unexpected Groq provider defaults")
+	}
+}

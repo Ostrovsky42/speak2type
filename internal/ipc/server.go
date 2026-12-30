@@ -22,6 +22,7 @@ type StateInfo struct {
 	State       string `json:"state"`
 	Recording   bool   `json:"recording"`
 	Language    string `json:"language"`
+	Provider    string `json:"provider"`
 	Profile     string `json:"profile"`
 	PendingASR  int    `json:"pending_asr,omitempty"`
 	LastError   string `json:"last_error,omitempty"`
@@ -31,6 +32,8 @@ type StateInfo struct {
 type Server struct {
 	socketPath string
 	listener   net.Listener
+	accept     sync.WaitGroup
+	handlers   sync.WaitGroup
 	conns      sync.Map // conn -> struct{}
 
 	HandleFunc func(msg Message) (interface{}, error)
@@ -55,7 +58,7 @@ func (s *Server) Start() error {
 	}
 	s.listener = l
 
-	go s.acceptLoop()
+	s.accept.Go(s.acceptLoop)
 	return nil
 }
 
@@ -64,10 +67,12 @@ func (s *Server) Stop() {
 		s.listener.Close()
 	}
 	os.Remove(s.socketPath)
+	s.accept.Wait()
 	s.conns.Range(func(key, value interface{}) bool {
 		key.(net.Conn).Close()
 		return true
 	})
+	s.handlers.Wait()
 }
 
 func (s *Server) acceptLoop() {
@@ -77,7 +82,7 @@ func (s *Server) acceptLoop() {
 			return
 		}
 		s.conns.Store(conn, struct{}{})
-		go s.handleConn(conn)
+		s.handlers.Go(func() { s.handleConn(conn) })
 	}
 }
 
@@ -115,13 +120,14 @@ func (s *Server) Broadcast(event string, data interface{}) {
 		Data:  payload,
 	}
 	raw, _ := json.Marshal(msg)
+	raw = append(raw, '\n')
 
 	s.conns.Range(func(key, value interface{}) bool {
 		conn := key.(net.Conn)
 		go func(c net.Conn) {
 			// Set a short deadline for the write to avoid blocking the goroutine forever
 			c.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
-			c.Write(append(raw, '\n'))
+			c.Write(raw)
 			// Clear deadline
 			c.SetWriteDeadline(time.Time{})
 		}(conn)

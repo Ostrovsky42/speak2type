@@ -7,7 +7,7 @@ Designed for Linux (X11-first) and macOS with platform-specific input backends.
 
 - **Robust VAD**: Silero VAD v6.2 (ONNX) preserves state across capture frames.
 - **Offline dictation** with Telegram's TinyASR and local language detection for English, Russian and Ukrainian. You can also build with whisper.cpp or explicitly select OpenAI or Groq.
-- **Text Stability**: LCS-based merging for flicker-free streaming.
+- **Dictation** keeps repeated words and sentences in separate speech windows.
 - **Reliable Injection**: Clipboard-based text insertion with target-window capture and focus restore.
 - **Diagnostics**: Built-in `doctor` command for environment verification.
 
@@ -83,7 +83,7 @@ Set `OPENAI_API_KEY` or `GROQ_API_KEY` before running the corresponding command.
 ./bin/speak2type run --asr-provider openai --asr-cloud-model gpt-4o-mini-transcribe
 ./bin/speak2type run --asr-provider groq --asr-cloud-model whisper-large-v3-turbo
 ```
-The tray menu can also save provider settings plus separate OpenAI/Groq API keys under `ASR Provider`; changes are reloaded by the daemon immediately.
+The tray shows the active provider. Switch while idle. Saving a key does not enable cloud transcription. A provider selected on the command line stays fixed until restart.
 
 **Verify System:**
 ```bash
@@ -151,6 +151,7 @@ The tray menu can also save provider settings plus separate OpenAI/Groq API keys
 **Run Tests:**
 ```bash
 make test
+make test-speech
 ```
 
 See [Architecture Notes](docs/architecture.md) for the native API and model sources.

@@ -1,3 +1,5 @@
+//go:build darwin
+
 package input
 
 import (
@@ -17,15 +19,6 @@ func requireCommand(name string) error {
 		return nil
 	}
 	return fmt.Errorf("%s not found in PATH", name)
-}
-
-func runCommand(name string, args ...string) error {
-	cmd := exec.Command(name, args...)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return commandError(name, err, out)
-	}
-	return nil
 }
 
 func runCommandWithInput(input, name string, args ...string) error {

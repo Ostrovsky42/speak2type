@@ -106,6 +106,9 @@ func (a *AudioService) Start() error {
 		return fmt.Errorf("audio service already started")
 	}
 
+	// A new recording must not inherit unread samples from a previous device.
+	a.ringBuffer.Reset()
+
 	// Configure capture device
 	deviceConfig := malgo.DefaultDeviceConfig(malgo.Capture)
 	deviceConfig.Capture.Format = a.config.Format
@@ -171,6 +174,18 @@ func (a *AudioService) Stop() error {
 
 	a.isRecording.Store(false)
 	return nil
+}
+
+// Drain consumes all unread samples after Stop, including a partial VAD frame.
+func (a *AudioService) Drain() []float32 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	if a.isRecording.Load() || a.ringBuffer == nil {
+		return nil
+	}
+	tail := make([]float32, a.ringBuffer.Available())
+	return tail[:a.ringBuffer.Read(tail)]
 }
 
 // Close releases all resources including malgo context.

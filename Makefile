@@ -135,20 +135,22 @@ release: dist-tray appimage
 	@./scripts/build_release.sh
 endif
 
-# Exercise the real ASR worker with a pinned public speech recording in CI.
+# Exercise the real ASR worker with pinned public speech recordings in CI.
 # Ordinary local unit tests stay offline after make deps.
 .PHONY: test-speech speech-fixture
 speech-fixture:
 	@mkdir -p testdata
 	curl -fsSL --retry 3 "https://raw.githubusercontent.com/ggml-org/whisper.cpp/19ceec8eac980403b714d603e5ca31653cd42a3f/samples/jfk.wav" -o testdata/jfk.wav
 	@echo "59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e  testdata/jfk.wav" | shasum -a 256 -c -
+	curl -fsSL --retry 3 "https://raw.githubusercontent.com/mozilla/DeepSpeech/6913ae817bc09159c64def7f130708682c197ba3/data/smoke_test/russian_sample_data/ru.wav" -o testdata/ru.wav
+	@echo "9169f0202f4e34c5e9d0bdcc1105c99300519adcfc59c542393f1049c235b1f8  testdata/ru.wav" | shasum -a 256 -c -
 
 test-speech: check-env speech-fixture
-	SPEAK2TYPE_TEST_SPEECH=testdata/jfk.wav go test $(GO_TAG_FLAGS) -count=1 -v -run '^TestTinyASRSpeech$$' ./internal/e2e
+	SPEAK2TYPE_TEST_SPEECH=testdata go test $(GO_TAG_FLAGS) -count=1 -v -run '^TestTinyASRSpeech$$' ./internal/e2e
 
 ifeq ($(GITHUB_ACTIONS),true)
 test: speech-fixture
-test: export SPEAK2TYPE_TEST_SPEECH := testdata/jfk.wav
+test: export SPEAK2TYPE_TEST_SPEECH := testdata
 endif
 
 test: check-env

@@ -33,10 +33,13 @@ type ASRService struct {
 	jobs    chan AudioWindow
 	results chan TranscriptionChunk
 
-	// Control
-	ctx    context.Context
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	// Admission never waits for the provider lock held during inference.
+	admission sync.Mutex
+	started   bool
+	stopOnce  sync.Once
+	ctx       context.Context
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
 }
 
 // NewASRService creates and initializes the ASR service.
@@ -48,9 +51,12 @@ func NewASRService(config ASRConfig) (*ASRService, error) {
 		return nil, err
 	}
 
-	serviceCtx, cancel := context.WithCancel(context.Background())
+	return newService(config, provider), nil
+}
 
-	s := &ASRService{
+func newService(config ASRConfig, provider Provider) *ASRService {
+	serviceCtx, cancel := context.WithCancel(context.Background())
+	return &ASRService{
 		config:   config,
 		provider: provider,
 		jobs:     make(chan AudioWindow, 3),
@@ -58,33 +64,59 @@ func NewASRService(config ASRConfig) (*ASRService, error) {
 		ctx:      serviceCtx,
 		cancel:   cancel,
 	}
-
-	return s, nil
 }
 
-// Start launches the worker goroutine.
+// Start launches at most one worker for the lifetime of the service.
 func (s *ASRService) Start() {
-	s.wg.Add(1)
-	go s.workerLoop()
+	s.admission.Lock()
+	defer s.admission.Unlock()
+	if s.started || s.ctx.Err() != nil {
+		return
+	}
+	s.started = true
+	s.wg.Go(s.workerLoop)
 }
 
-// Stop terminates the worker and releases resources.
+// Stop rejects further work, joins the worker and any ongoing reload, then
+// releases the provider. Every concurrent caller waits for the same shutdown.
 func (s *ASRService) Stop() {
-	s.cancel()
-	s.wg.Wait()
+	s.stopOnce.Do(func() {
+		s.admission.Lock()
+		s.cancel()
+		s.admission.Unlock()
+		s.wg.Wait()
 
-	if closer, ok := s.provider.(closeProvider); ok {
+		s.mu.Lock()
+		releaseProvider(s.provider)
+		s.provider = nil
+		s.mu.Unlock()
+
+		close(s.jobs)
+		for range s.jobs {
+			// Discard queued audio after cancellation.
+		}
+		close(s.results)
+	})
+}
+
+func releaseProvider(provider Provider) {
+	if closer, ok := provider.(closeProvider); ok {
 		_ = closer.Close()
 	}
-
-	close(s.jobs)
-	close(s.results)
 }
 
 // Submit adds an audio window to the processing queue.
 // If the queue is full, it drops the OLDEST item to maintain real-time responsiveness.
 // This is a non-blocking call and returns how many queued windows were dropped.
 func (s *ASRService) Submit(window AudioWindow) (dropped int, err error) {
+	s.admission.Lock()
+	defer s.admission.Unlock()
+	if err := s.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if len(window.Samples) == 0 {
+		return 0, errors.New("empty ASR audio window")
+	}
 	select {
 	case s.jobs <- window:
 		return 0, nil
@@ -113,9 +145,7 @@ func (s *ASRService) Results() <-chan TranscriptionChunk {
 }
 
 func (s *ASRService) workerLoop() {
-	defer s.wg.Done()
-
-	for {
+	for s.ctx.Err() == nil {
 		select {
 		case <-s.ctx.Done():
 			return
@@ -126,10 +156,6 @@ func (s *ASRService) workerLoop() {
 }
 
 func (s *ASRService) processWindow(window AudioWindow) {
-	if len(window.Samples) == 0 {
-		return
-	}
-
 	s.mu.RLock()
 	languageMode := s.config.LanguageMode
 	timeout := s.config.Timeout
@@ -145,40 +171,58 @@ func (s *ASRService) processWindow(window AudioWindow) {
 	text, err := provider.Transcribe(ctx, window.Samples)
 	cancel()
 	s.mu.RUnlock()
-	if err != nil {
-		s.results <- TranscriptionChunk{Error: fmt.Errorf("processing failed: %w", err)}
-		return
-	}
 
-	// Always emit a completion event so callers can track in-flight work,
-	// even if the provider didn't produce any text.
-	s.results <- TranscriptionChunk{
+	// Count every completion (including errors and silence) until shutdown.
+	result := TranscriptionChunk{
 		Text:     text,
 		Language: languageMode,
 		StartSec: 0,
 		EndSec:   float32(len(window.Samples)) / float32(sampleRate),
 		Prob:     1.0,
 	}
+	if err != nil {
+		result = TranscriptionChunk{Error: fmt.Errorf("processing failed: %w", err)}
+	}
+	select {
+	case s.results <- result:
+	case <-s.ctx.Done():
+	}
 }
 
 // Reconfigure swaps the active ASR provider while keeping queues and workers alive.
 func (s *ASRService) Reconfigure(config ASRConfig) error {
+	return s.reconfigure(config, newProvider)
+}
+
+func (s *ASRService) reconfigure(config ASRConfig, load func(ASRConfig) (Provider, error)) error {
+	s.admission.Lock()
+	if err := s.ctx.Err(); err != nil {
+		s.admission.Unlock()
+		return err
+	}
+	s.wg.Add(1)
+	s.admission.Unlock()
+	defer s.wg.Done()
+
 	config = config.normalized()
 
-	provider, err := newProvider(config)
+	provider, err := load(config)
 	if err != nil {
 		return err
 	}
 
 	s.mu.Lock()
+	if err := s.ctx.Err(); err != nil {
+		s.mu.Unlock()
+		releaseProvider(provider)
+		return err
+	}
 	oldProvider := s.provider
 	s.config = config
 	s.provider = provider
 	s.mu.Unlock()
 
-	if closer, ok := oldProvider.(closeProvider); ok {
-		_ = closer.Close()
-	}
+	releaseProvider(oldProvider)
 	return nil
 }
 
@@ -193,6 +237,9 @@ func (s *ASRService) Config() ASRConfig {
 func (s *ASRService) SetLanguageMode(lang string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.ctx.Err(); err != nil {
+		return err
+	}
 	if setter, ok := s.provider.(languageSetter); ok {
 		if err := setter.SetLanguageMode(lang); err != nil {
 			return err
