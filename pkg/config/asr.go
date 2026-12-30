@@ -7,33 +7,43 @@ const (
 	WhisperModel = "models/ggml-base.bin"
 )
 
-// ResolveASR applies command-line overrides without changing the saved settings.
-// Old installs wrote the GGML base path even when no model was selected. Migrate
-// that default, but keep an explicitly chosen custom GGML model on Whisper.
+// ResolveASR applies CLI overrides once. Only legacy local configurations
+// migrate the old ggml-base default. An explicit model always wins.
 func (a ASRConfig) ResolveASR(providerOverride, modelOverride string) (string, string) {
 	provider := strings.ToLower(strings.TrimSpace(a.Provider))
 	path := strings.TrimSpace(a.ModelPath)
-	if override := strings.ToLower(strings.TrimSpace(providerOverride)); override != "" {
-		provider = override
+	explicit := strings.ToLower(strings.TrimSpace(providerOverride))
+	if explicit != "" {
+		provider = explicit
 	}
-	override := strings.TrimSpace(modelOverride)
-	if override != "" {
-		path = override
+	if model := strings.TrimSpace(modelOverride); model != "" {
+		if explicit == "" || explicit == "local" {
+			provider = "tinyasr"
+			if strings.HasSuffix(strings.ToLower(model), ".bin") {
+				provider = "whisper"
+			}
+		}
+		return provider, model
 	}
+	isGGML := strings.HasSuffix(strings.ToLower(path), ".bin")
 	if provider == "" || provider == "local" {
 		provider = "tinyasr"
-		if strings.HasSuffix(strings.ToLower(path), ".bin") && (override != "" || path != WhisperModel) {
+		if isGGML && path != WhisperModel {
 			provider = "whisper"
 		}
 	}
-	if override == "" {
-		switch provider {
-		case "tinyasr":
-			if path == "" || path == WhisperModel || (providerOverride != "" && strings.HasSuffix(path, ".bin")) {
+	switch provider {
+	case "tinyasr":
+		if path == "" || isGGML {
+			path = a.TinyASRModelPath
+			if path == "" {
 				path = TinyASRModel
 			}
-		case "whisper":
-			if path == "" || strings.HasSuffix(path, ".tzf") {
+		}
+	case "whisper":
+		if path == "" || strings.HasSuffix(strings.ToLower(path), ".tzf") {
+			path = a.WhisperModelPath
+			if path == "" {
 				path = WhisperModel
 			}
 		}

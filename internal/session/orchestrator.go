@@ -312,16 +312,32 @@ func (o *Orchestrator) StopSession() {
 // appendCaptureTailLocked routes unread samples from the stopped device once.
 // A blocked paste can leave more than one full frame waiting in the ring.
 func (o *Orchestrator) appendCaptureTailLocked(tail []float32) {
-	switch {
-	case o.isSpeaking || len(o.speechBuffer) > 0:
-		o.speechBuffer = append(o.speechBuffer, tail...)
-	case !o.submittedAudio:
+	hasSpeech := o.isSpeaking || len(o.speechBuffer) > 0
+	if !hasSpeech && !o.submittedAudio {
+		// This fallback already contains every pre-roll frame.
 		o.appendSessionAudioLocked(tail)
-	case len(tail) >= o.effectiveSampleRate()/4:
-		// After an earlier utterance, keep only the new backlog and apply
-		// the same minimum as the session fallback to avoid tiny silent jobs.
-		o.speechBuffer = tail
+		return
 	}
+
+	// Stop may precede the gate's speech-start confirmation. Only recover the
+	// voiced suffix, never the older silence or audio submitted previously.
+	var pending [][]float32
+	if len(o.preRollBuffer) > 0 {
+		n := min(len(o.preRollBuffer), o.deps.Gate.PendingSpeechFrames())
+		pending = o.preRollBuffer[len(o.preRollBuffer)-n:]
+		o.preRollBuffer = nil
+	}
+	samples := len(tail)
+	for _, frame := range pending {
+		samples += len(frame)
+	}
+	if !hasSpeech && samples < o.effectiveSampleRate()/4 {
+		return
+	}
+	for _, frame := range pending {
+		o.speechBuffer = append(o.speechBuffer, frame...)
+	}
+	o.speechBuffer = append(o.speechBuffer, tail...)
 }
 
 // setState updates the state and emits an event. (Caller must hold lock)

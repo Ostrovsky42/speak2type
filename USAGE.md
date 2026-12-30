@@ -71,7 +71,7 @@ speak2type run --asr-provider tinyasr --lang uk --asr-model models/en-ru-uk.tzf
 
 The default pack supports Russian (`ru`), Ukrainian (`uk`) and English (`en`). In `auto` mode, TinyLID selects one language for each audio window. If it guesses the wrong language for a short phrase, specify `--lang`. Use `--asr-prompt` to suggest names and technical terms to the local decoder. The terms are hints and may still be misrecognized.
 
-TinyASR uses an unpacked `.tzf` file. `--asr-model` selects the speech model, while `--model` selects the voice activity detector. The output is plain text with punctuation, without word timestamps or automatic paragraph breaks.
+TinyASR uses an unpacked `.tzf` file. Specifying `--asr-model` alone selects a local engine even if a cloud provider is saved. A `.bin` selects Whisper. A `.tzf` selects TinyASR. To change providers from the tray, start without either `--asr-provider` or `--asr-model`. `--asr-model` selects the speech model, while `--model` selects the voice activity detector. The output is plain text with punctuation, without word timestamps or automatic paragraph breaks.
 
 ### Upgrading from Whisper
 

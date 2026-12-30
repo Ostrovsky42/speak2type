@@ -43,6 +43,8 @@ type VADConfig struct {
 type ASRConfig struct {
 	Provider         string `json:"provider"`                 // tinyasr, whisper, local (legacy), openai, groq
 	ModelPath        string `json:"model_path"`               // Local .tzf or GGML model
+	TinyASRModelPath string `json:"tinyasr_model_path,omitempty"`
+	WhisperModelPath string `json:"whisper_model_path,omitempty"`
 	Model            string `json:"model"`                    // Cloud provider model ID
 	Endpoint         string `json:"endpoint"`                 // Optional OpenAI-compatible transcription endpoint override
 	APIKey           string `json:"api_key,omitempty"`        // Legacy fallback cloud API key stored in config

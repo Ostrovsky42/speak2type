@@ -59,6 +59,11 @@ func RunSession(args []string) int {
 	var sigChan chan os.Signal
 	fs.Parse(args)
 
+	providerFlag := strings.ToLower(strings.TrimSpace(*asrProvider))
+	if strings.TrimSpace(*asrModelPath) != "" && (providerFlag == "openai" || providerFlag == "groq") {
+		fmt.Println("Use --asr-cloud-model with a cloud provider. --asr-model selects a local model.")
+		return 1
+	}
 	if IsDaemonRunning() {
 		fmt.Println("❌ speak2type is already running.")
 		return 1
@@ -377,8 +382,8 @@ func RunSession(args []string) int {
 			default:
 				return nil, fmt.Errorf("unknown provider %q", params.Provider)
 			}
-			if strings.TrimSpace(*asrProvider) != "" {
-				return nil, fmt.Errorf("ASR provider is fixed by --asr-provider, restart without that flag to switch")
+			if strings.TrimSpace(*asrProvider) != "" || strings.TrimSpace(*asrModelPath) != "" {
+				return nil, fmt.Errorf("ASR provider is fixed by the command line, restart without --asr-provider or --asr-model to switch")
 			}
 			saved.ASR.SelectProvider(params.Provider)
 			next = buildASRConfig(saved)

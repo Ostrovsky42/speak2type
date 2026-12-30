@@ -32,6 +32,7 @@ type Gate struct {
 	lastTransition time.Time // When the last confirmed transition occurred
 	triggered      bool      // Tentative trigger state (before min duration)
 	triggerTime    time.Time // When the tentative trigger happened
+	pendingFrames  int       // Consecutive speech frames awaiting a confirmed start
 }
 
 // GateConfig defines parameters for the hysteresis gate.
@@ -78,6 +79,7 @@ func (g *Gate) Process(probability float32) (GateEvent, bool) {
 	if g.state == StateSilence {
 		// Logic for transitioning Silence -> Speech
 		if probability >= g.config.ThresholdStart {
+			g.pendingFrames++
 			if !g.triggered {
 				// Potential start of speech
 				g.triggered = true
@@ -91,12 +93,14 @@ func (g *Gate) Process(probability float32) (GateEvent, bool) {
 					g.startTime = now
 					g.lastTransition = now
 					g.triggered = false
+					g.pendingFrames = 0
 					event = EventSpeechStart
 				}
 			}
 		} else {
 			// Signal dropped below threshold, reset trigger
 			g.triggered = false
+			g.pendingFrames = 0
 		}
 	} else {
 		// Logic for transitioning Speech -> Silence
@@ -133,6 +137,12 @@ func (g *Gate) Reset() {
 	g.startTime = now
 	g.lastTransition = now
 	g.triggered = false
+	g.pendingFrames = 0
+}
+
+// PendingSpeechFrames counts the unconfirmed speech at the end of pre-roll.
+func (g *Gate) PendingSpeechFrames() int {
+	return g.pendingFrames
 }
 
 // CurrentState returns the current stable state.

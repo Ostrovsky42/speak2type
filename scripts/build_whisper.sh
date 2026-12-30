@@ -18,7 +18,7 @@ mkdir -p "$LIB_DIR"
 cd "$WHISPER_ROOT"
 
 echo "   Configuring CMake..."
-cmake -B build -DWHISPER_BUILD_SHARED=ON -DGGML_NATIVE=OFF
+cmake -B build -DBUILD_SHARED_LIBS=ON -DGGML_NATIVE=OFF -DWHISPER_BUILD_EXAMPLES=OFF -DWHISPER_BUILD_TESTS=OFF
 
 echo "   Compiling..."
 JOBS="${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)}"

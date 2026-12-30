@@ -3,6 +3,7 @@ package asr
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/Ostrovsky42/speak2type/pkg/config"
@@ -65,6 +66,13 @@ func DefaultConfig() ASRConfig {
 }
 
 func newProvider(config ASRConfig) (Provider, error) {
+	path := strings.ToLower(config.ModelPath)
+	switch {
+	case config.Provider == ProviderWhisper && strings.HasSuffix(path, ".tzf"):
+		return nil, fmt.Errorf("Whisper requires a GGML model, got %q", config.ModelPath)
+	case config.Provider == ProviderTinyASR && strings.HasSuffix(path, ".bin"):
+		return nil, fmt.Errorf("TinyASR requires a .tzf pack, got %q", config.ModelPath)
+	}
 	switch config.Provider {
 	case ProviderTinyASR:
 		return newTinyASRProvider(config)
@@ -80,8 +88,11 @@ func newProvider(config ASRConfig) (Provider, error) {
 }
 
 func (c ASRConfig) normalized() ASRConfig {
-	stored := config.ASRConfig{Provider: c.Provider, ModelPath: c.ModelPath}
-	c.Provider, c.ModelPath = stored.ResolveASR("", "")
+	c.Provider = strings.ToLower(strings.TrimSpace(c.Provider))
+	if c.Provider == "" || c.Provider == ProviderLocal || c.ModelPath == "" {
+		stored := config.ASRConfig{Provider: c.Provider, ModelPath: c.ModelPath}
+		c.Provider, c.ModelPath = stored.ResolveASR("", "")
+	}
 	if c.SampleRate == 0 {
 		c.SampleRate = 16000
 	}

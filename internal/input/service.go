@@ -45,7 +45,7 @@ func NewKeyboardInjector(cfg Config) (*KeyboardInjector, error) {
 	sessionType := os.Getenv("XDG_SESSION_TYPE")
 	isWayland := sessionType == "wayland"
 
-	if runtime.GOOS == "linux" && os.Getenv("DISPLAY") == "" && !isWayland {
+	if !cfg.DryRun && runtime.GOOS == "linux" && os.Getenv("DISPLAY") == "" && !isWayland {
 		return nil, fmt.Errorf("DISPLAY not set and not in Wayland: input injection impossible")
 	}
 
@@ -70,6 +70,11 @@ func (s *KeyboardInjector) CaptureTargetWindow() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	// Never capture or activate a desktop window during a diagnostic run.
+	if s.conf.DryRun || !s.enabled {
+		s.targetWindow = nil
+		return ""
+	}
 	label := activeWindowLabel()
 	s.targetWindow = &targetWindow{
 		handle: robotgo.GetActive(),

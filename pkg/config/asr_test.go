@@ -50,3 +50,18 @@ func TestSelectProvider(t *testing.T) {
 		t.Fatal("unexpected Groq provider defaults")
 	}
 }
+
+func TestProviderRoundTripKeepsBothLocalModels(t *testing.T) {
+	cfg := ASRConfig{Provider: "local", ModelPath: "models/large.bin"}
+	cfg.SelectProvider("tinyasr")
+	cfg.ModelPath = "models/other.tzf"
+	cfg.SelectProvider("groq")
+	cfg.SelectProvider("whisper")
+	if cfg.ModelPath != "models/large.bin" {
+		t.Fatalf("lost custom GGML path: %q", cfg.ModelPath)
+	}
+	cfg.SelectProvider("tinyasr")
+	if cfg.ModelPath != "models/other.tzf" {
+		t.Fatalf("lost custom TinyASR path: %q", cfg.ModelPath)
+	}
+}
