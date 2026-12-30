@@ -78,10 +78,9 @@ type Orchestrator struct {
 	pendingASR     int  // Counter for in-flight ASR jobs
 	submittedAudio bool // A window was accepted during this session, even if already drained
 
-	committedLen              int
-	transcriptionFinished     bool
-	processingInjectionFailed bool
-	inputUnavailableReported  bool
+	committedLen          int
+	transcriptionFinished bool
+	sessionFailed         bool
 
 	// Pre-roll buffer (stores recent silence chunks)
 	preRollBuffer [][]float32
@@ -250,8 +249,7 @@ func (o *Orchestrator) StartSession(mode Mode) error {
 	o.preRollBuffer = nil
 	o.committedLen = 0
 	o.transcriptionFinished = false
-	o.processingInjectionFailed = false
-	o.inputUnavailableReported = false
+	o.sessionFailed = false
 
 	// Capture the target window so paste can return there after long ASR processing.
 	if o.deps.Input != nil {
@@ -296,6 +294,9 @@ func (o *Orchestrator) StopSession() {
 	// Keep the transition and final submissions atomic with respect to result
 	// accounting. A fast result must not finish the session before the tail is queued.
 	_ = o.deps.Audio.Stop()
+	if lost := o.deps.Audio.OverwrittenSamples(); lost > 0 {
+		o.failLocked("audio_overflow", fmt.Sprintf("capture lost %d samples", lost), "repeat the missing speech")
+	}
 	o.appendCaptureTailLocked(o.deps.Audio.Drain())
 	o.flushAudioLocked()
 	if !o.submittedAudio {
@@ -362,6 +363,18 @@ func (o *Orchestrator) publishEvent(evt event.Event) {
 }
 
 func (o *Orchestrator) publishError(code, message, hint string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.failLocked(code, message, hint)
+}
+
+// Keep the first failure for the recording. A failing VAD may return an error
+// on every frame, and later successful windows cannot repair missing audio.
+func (o *Orchestrator) failLocked(code, message, hint string) {
+	if o.sessionFailed {
+		return
+	}
+	o.sessionFailed = true
 	o.publishEvent(event.Event{
 		Type:      event.TypeError,
 		Level:     event.LevelError,
@@ -388,7 +401,14 @@ func (o *Orchestrator) loop() {
 			if !ok {
 				err := fmt.Errorf("ASR results channel closed")
 				o.events <- Event{Type: EventError, Error: err}
-				o.publishError("asr_results_closed", err.Error(), "restart the daemon")
+				o.mu.Lock()
+				if o.state == StateListening {
+					_ = o.deps.Audio.Stop()
+				}
+				o.failLocked("asr_results_closed", err.Error(), "restart the daemon")
+				o.pendingASR = 0
+				o.setState(StateIdle)
+				o.mu.Unlock()
 				return
 			}
 			if res.Error != nil {
@@ -398,16 +418,12 @@ func (o *Orchestrator) loop() {
 			if res.Text == "" {
 				fmt.Printf(" [Orch] ASR returned empty text (lang=%s)\n", res.Language)
 			} else {
-				fmt.Printf(" [Orch] ASR raw: %q\n", res.Text)
 				committed, tentative := o.deps.Merger.ProcessFinalWindow(res.Text)
 
 				if committed != "" {
 					o.addCommittedLen(len(committed))
 					o.injectText(committed)
 				}
-
-				// Log lang/comm/tent for debugging
-				fmt.Printf(" [Orch] Lang: [%s] Comm: %q Tent: %q\n", res.Language, committed, tentative)
 
 				if committed != "" || tentative != "" {
 					o.emitFullText(committed, tentative)
@@ -452,6 +468,7 @@ func (o *Orchestrator) loop() {
 
 			prob, err := o.deps.VAD.Process(chunk)
 			if err != nil {
+				o.failLocked("vad_error", err.Error(), "check the VAD model and audio format")
 				o.mu.Unlock()
 				continue
 			}
@@ -537,6 +554,7 @@ func (o *Orchestrator) submitAudioLocked(samples []float32, source string) {
 
 	dropped, err := o.deps.ASR.Submit(asr.AudioWindow{Samples: buf})
 	if dropped > 0 {
+		o.failLocked("asr_overflow", "ASR queue full, speech was dropped", "repeat the missing speech")
 		if dropped > o.pendingASR {
 			o.pendingASR = 0
 		} else {
@@ -550,7 +568,7 @@ func (o *Orchestrator) submitAudioLocked(samples []float32, source string) {
 		fmt.Printf(" [Orch] Submitted %s audio to ASR: %.2fs (%d samples)\n", source, float64(len(buf))/float64(o.effectiveSampleRate()), len(buf))
 	} else {
 		o.events <- Event{Type: EventError, Error: err}
-		o.publishError("asr_submit_failed", err.Error(), "check model files and available memory")
+		o.failLocked("asr_submit_failed", err.Error(), "check model files and available memory")
 	}
 }
 
@@ -591,22 +609,17 @@ func (o *Orchestrator) emitFullText(committed, tentative string) {
 	}
 }
 
-func (o *Orchestrator) markInjectionFailed() {
-	o.mu.Lock()
-	o.processingInjectionFailed = true
-	o.mu.Unlock()
-}
-
 func (o *Orchestrator) injectText(text string) {
 	if text == "" {
 		return
 	}
 
-	state := o.currentState()
 	emitState := event.State("")
-	if state == StateProcessing {
+	o.mu.Lock()
+	if o.state == StateProcessing && !o.sessionFailed {
 		emitState = event.StateInjecting
 	}
+	o.mu.Unlock()
 
 	o.publishEvent(event.Event{
 		Type:  event.TypeInjectionStarted,
@@ -615,18 +628,7 @@ func (o *Orchestrator) injectText(text string) {
 	})
 
 	if o.deps.Input == nil {
-		o.mu.Lock()
-		shouldReport := !o.inputUnavailableReported
-		if shouldReport {
-			o.inputUnavailableReported = true
-		}
-		o.mu.Unlock()
-		if shouldReport {
-			o.publishError("inject_unavailable", "input injector unavailable", "run on X11 or enable injection")
-		}
-		if state == StateProcessing {
-			o.markInjectionFailed()
-		}
+		o.publishError("inject_unavailable", "input injector unavailable", "run on X11 or enable injection")
 		return
 	}
 
@@ -639,9 +641,6 @@ func (o *Orchestrator) injectText(text string) {
 				o.events <- Event{Type: EventError, Text: text, Error: fmt.Errorf("%s", errMsg)}
 				o.publishError("focus_guard", errMsg, "start recording from the target app with the hotkey, or disable focus guard")
 			}
-			if state == StateProcessing {
-				o.markInjectionFailed()
-			}
 			return
 		}
 		if !o.deps.Input.IsTargetWindowActive() {
@@ -649,9 +648,6 @@ func (o *Orchestrator) injectText(text string) {
 			errMsg := fmt.Sprintf("focus guard: captured target window %q is not active (current %q, injection cancelled)", o.focusWindow, currentWindow)
 			o.events <- Event{Type: EventError, Text: text, Error: fmt.Errorf("%s", errMsg)}
 			o.publishError("focus_guard", errMsg, "start recording from the target app with the hotkey, or disable focus guard")
-			if state == StateProcessing {
-				o.markInjectionFailed()
-			}
 			return
 		}
 	}
@@ -661,9 +657,6 @@ func (o *Orchestrator) injectText(text string) {
 			o.publishError("inject_unavailable", "input injection disabled", "enable injection permissions or avoid Wayland without --force-wayland-inject")
 		} else {
 			o.publishError("inject_failed", err.Error(), "check permissions and active window focus")
-		}
-		if state == StateProcessing {
-			o.markInjectionFailed()
 		}
 		return
 	}
@@ -683,12 +676,16 @@ func (o *Orchestrator) emitTranscriptionFinished() {
 	}
 	o.transcriptionFinished = true
 	textLen := o.committedLen
+	state := event.StateTranscribing
+	if o.sessionFailed {
+		state = event.StateError
+	}
 	o.mu.Unlock()
 
 	o.publishEvent(event.Event{
 		Type:    event.TypeTranscriptionFinished,
 		Level:   event.LevelInfo,
-		State:   event.StateTranscribing,
+		State:   state,
 		TextLen: textLen,
 	})
 }
@@ -713,7 +710,7 @@ func (o *Orchestrator) finishProcessing() {
 	}
 
 	o.mu.Lock()
-	failed := o.processingInjectionFailed
+	failed := o.sessionFailed
 	shouldIdle := o.state == StateProcessing && o.pendingASR == 0
 	o.mu.Unlock()
 

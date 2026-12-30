@@ -43,7 +43,7 @@ jobs:
 
       - name: Test tray and concurrent state changes
         run: |
-          go test -race -tags "nohook,tinyasr,no_whisper,tray" ./internal/cli/tray ./internal/ipc ./internal/asr ./internal/session ./internal/merger ./pkg/config
+          go test -race -tags "nohook,tinyasr,no_whisper,tray" ./internal/cli/tray ./internal/ipc ./internal/audio ./internal/input ./internal/asr ./internal/session ./internal/merger ./pkg/config
 
       - name: Vet
         run: make vet BUILD_TAGS=nohook

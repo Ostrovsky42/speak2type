@@ -290,6 +290,8 @@ func RunSession(args []string) int {
 	// 5. Init Input Service
 	fmt.Println("Initializing Input Injector...")
 	inputConfig := input.Config{
+		DisableFocusGuard: *disableFocusGuard || cfg.Session.DisableFocusGuard,
+
 		Enabled:      true,
 		ForceWayland: *forceWayland,
 		DryRun:       *dryRun,
@@ -551,13 +553,13 @@ func RunSession(args []string) int {
 			case session.EventFullText:
 				stopProcessingProgress()
 				if isDaemon {
-					fmt.Printf("\n📝 %s\n", evt.Text)
+					fmt.Printf("\nTranscription update (%d bytes)\n", len(evt.Text))
 				} else {
 					fmt.Printf("\r\033[K📝 %s", evt.Text)
 				}
 			case session.EventError:
 				stopProcessingProgress()
-				if evt.Text != "" {
+				if !isDaemon && evt.Text != "" {
 					fmt.Printf("\n⚠️  Injection Blocked: %v (text: %q)\n", evt.Error, evt.Text)
 				} else {
 					fmt.Printf("\n❌ Error: %v\n", evt.Error)

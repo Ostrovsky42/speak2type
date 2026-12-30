@@ -21,3 +21,20 @@ func TestDrainStoppedCapture(t *testing.T) {
 		}
 	}
 }
+
+func TestRecordingReportsEvictedSamples(t *testing.T) {
+	a := &AudioService{ringBuffer: NewRingBuffer(RingBufferConfig{DurationSeconds: 1, SampleRate: 4})}
+	a.onAudioCallback(make([]byte, 5*4), 5, 4)
+	stats := a.GetStats()
+	if stats.BufferStats.Available != 3 || stats.DroppedFrames != 2 || stats.DropRate != 40 {
+		t.Fatalf("unexpected accounting: %+v", stats)
+	}
+	a.Drain()
+	if a.OverwrittenSamples() != 2 {
+		t.Fatal("draining must preserve the number of lost samples")
+	}
+	a.ringBuffer.Reset()
+	if a.OverwrittenSamples() != 0 {
+		t.Fatal("a new recording inherited the previous loss")
+	}
+}

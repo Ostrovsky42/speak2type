@@ -65,19 +65,13 @@ func RunDoctor() int {
 
 		// Clipboard check
 		printSection("2. Clipboard Access")
-		original, err := robotgo.ReadAll()
+		_, err := robotgo.ReadAll()
 		if err != nil {
 			printFail(fmt.Sprintf("Failed to read clipboard: %v", err))
 			failCount++
 		} else {
-			printOk("Clipboard READ works.")
-			err = robotgo.WriteAll(original)
-			if err != nil {
-				printFail(fmt.Sprintf("Failed to write clipboard: %v", err))
-				failCount++
-			} else {
-				printOk("Clipboard WRITE works.")
-			}
+			// Rewriting a text snapshot would discard other clipboard formats.
+			printOk("Clipboard read works. Write was not attempted.")
 		}
 
 	} else if goos == "darwin" {

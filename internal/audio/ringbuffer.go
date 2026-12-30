@@ -32,7 +32,7 @@ type RingBuffer struct {
 	mutex sync.Mutex
 
 	// Statistics
-	overflows  atomic.Uint64 // Count of buffer overflow events
+	overflows  atomic.Uint64 // Number of overwritten unread samples
 	writeCount atomic.Uint64 // Total samples written
 }
 

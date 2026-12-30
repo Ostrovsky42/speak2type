@@ -69,9 +69,9 @@ func newProvider(config ASRConfig) (Provider, error) {
 	path := strings.ToLower(config.ModelPath)
 	switch {
 	case config.Provider == ProviderWhisper && strings.HasSuffix(path, ".tzf"):
-		return nil, fmt.Errorf("Whisper requires a GGML model, got %q", config.ModelPath)
+		return nil, fmt.Errorf("whisper.cpp requires a GGML model, got %q", config.ModelPath)
 	case config.Provider == ProviderTinyASR && strings.HasSuffix(path, ".bin"):
-		return nil, fmt.Errorf("TinyASR requires a .tzf pack, got %q", config.ModelPath)
+		return nil, fmt.Errorf("local TinyASR requires a .tzf pack, got %q", config.ModelPath)
 	}
 	switch config.Provider {
 	case ProviderTinyASR:

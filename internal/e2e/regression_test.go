@@ -1,6 +1,8 @@
 package e2e
 
 import (
+	"math"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -54,71 +56,55 @@ func TestE2E_VAD_Regression(t *testing.T) {
 	}
 	defer v.Close()
 
-	gate := vad.NewGate(vad.GateConfig{
-		ThresholdStart:     0.5,
-		ThresholdEnd:       0.35,
-		MinSpeechDuration:  0,
-		MinSilenceDuration: 0,
-	})
-
-	t.Run("Tone (Non-Speech)", func(t *testing.T) {
-		path := filepath.Join(projectRoot, "testdata/tone_1khz.wav")
-		t.Logf("Reading wav from %s", path)
-		if _, err := os.Stat(path); os.IsNotExist(err) {
-			t.Skipf("test wav missing at %s", path)
+	// Pinned speech fixtures are available in CI. Generate the negative
+	// controls in memory so a fresh checkout exercises VAD without extra WAVs.
+	tone := make([]float32, config.SampleRate*2)
+	noise := make([]float32, len(tone))
+	rng := rand.New(rand.NewPCG(42, 17))
+	for i := range tone {
+		tone[i] = 0.1 * float32(math.Sin(2*math.Pi*1000*float64(i)/float64(config.SampleRate)))
+		noise[i] = 0.1 * (2*rng.Float32() - 1)
+	}
+	check := func(t *testing.T, samples []float32, wantSpeech bool) {
+		t.Helper()
+		if err := v.ResetState(); err != nil {
+			t.Fatal(err)
 		}
-		samples, err := audio.ReadWavFile(path)
-		if err != nil {
-			t.Fatalf("Failed to read test wav: %v", err)
-		}
-		t.Logf("Read %d samples", len(samples))
-
-		// Process in chunks
-		chunkSize := config.ChunkSize
-		speechDetected := false
-		maxProb := float32(0)
-		for i := 0; i+chunkSize <= len(samples); i += chunkSize {
-			chunk := samples[i : i+chunkSize]
-			prob, err := v.Process(chunk)
+		// Check acoustic classification separately from wall-clock debounce.
+		gate := vad.NewGate(vad.GateConfig{ThresholdStart: 0.5, ThresholdEnd: 0.35})
+		detected := false
+		var peak float32
+		for len(samples) >= config.ChunkSize {
+			prob, err := v.Process(samples[:config.ChunkSize])
 			if err != nil {
-				t.Fatalf("VAD Error: %v", err)
+				t.Fatal(err)
 			}
-			if prob > maxProb {
-				maxProb = prob
+			if !(prob >= 0 && prob <= 1) {
+				t.Fatalf("invalid probability %g", prob)
 			}
-			_, isSpeech := gate.Process(prob)
-			if isSpeech {
-				speechDetected = true
-			}
+			peak = max(peak, prob)
+			_, active := gate.Process(prob)
+			detected = detected || active
+			samples = samples[config.ChunkSize:]
 		}
-		t.Logf("Processing complete. Max Prob: %.4f, Speech detected: %v", maxProb, speechDetected)
-
-		if speechDetected {
-			t.Error("VAD incorrectly detected tone as speech")
+		if detected != wantSpeech {
+			t.Errorf("speech = %v, want %v (peak %g)", detected, wantSpeech, peak)
 		}
-	})
-
-	t.Run("Noise (Silence)", func(t *testing.T) {
-		path := filepath.Join(projectRoot, "testdata/noise_keyboard.wav")
-		if _, err := os.Stat(path); os.IsNotExist(err) {
-			t.Skipf("test wav missing at %s", path)
+	}
+	t.Run("tone", func(t *testing.T) { check(t, tone, false) })
+	t.Run("noise", func(t *testing.T) { check(t, noise, false) })
+	if dir := os.Getenv("SPEAK2TYPE_TEST_SPEECH"); dir != "" {
+		if !filepath.IsAbs(dir) {
+			dir = filepath.Join(projectRoot, dir)
 		}
-		samples, err := audio.ReadWavFile(path)
-		if err != nil {
-			t.Fatalf("Failed to read test wav: %v", err)
+		for _, name := range []string{"ru.wav", "uk.wav", "jfk.wav"} {
+			t.Run(name, func(t *testing.T) {
+				samples, err := audio.ReadWavFile(filepath.Join(dir, name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				check(t, samples, true)
+			})
 		}
-
-		chunkSize := config.ChunkSize
-		for i := 0; i+chunkSize <= len(samples); i += chunkSize {
-			chunk := samples[i : i+chunkSize]
-			prob, _ := v.Process(chunk)
-			_, isSpeech := gate.Process(prob)
-			if isSpeech {
-				// We expect noise_keyboard.wav generated at 0.1 amp to be below threshold
-				// but VAD might be sensitive.
-				// Just log for now or assert if Threshold is high enough.
-				t.Logf("Warning: VAD detected noise as speech (prob: %.4f)", prob)
-			}
-		}
-	})
+	}
 }

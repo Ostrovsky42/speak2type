@@ -5,6 +5,8 @@ import (
 
 	"github.com/Ostrovsky42/speak2type/internal/asr"
 	"github.com/Ostrovsky42/speak2type/internal/audio"
+	"github.com/Ostrovsky42/speak2type/internal/event"
+	"github.com/Ostrovsky42/speak2type/internal/input"
 	"github.com/Ostrovsky42/speak2type/internal/merger"
 )
 
@@ -99,7 +101,79 @@ func TestMergerIntegration(t *testing.T) {
 }
 
 func TestTranscriptionInjectionFlow(t *testing.T) {
-	// This would test result -> injection.
-	// Since we refactored injector, we can verify that
-	// orchestrated loop calls Paste/Type.
+	dryRun, err := input.NewKeyboardInjector(input.Config{DryRun: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		live  *input.KeyboardInjector
+		final *input.KeyboardInjector
+		want  event.State
+	}{
+		{"both succeed", dryRun, dryRun, event.StateDone},
+		{"failed while listening", nil, dryRun, event.StateError},
+		{"failed final injection", dryRun, nil, event.StateError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bus := event.NewBus()
+			o := NewOrchestrator(Config{}, Dependencies{
+				Audio:  &audio.AudioService{},
+				Merger: merger.NewMergerService(merger.DefaultConfig()),
+				Input:  tc.live,
+			})
+			o.SetEventBus(bus)
+			o.state = StateListening
+			o.deps.Merger.ProcessFinalWindow("Первая.")
+			committed, _ := o.deps.Merger.ProcessFinalWindow("Вторая.")
+			o.injectText(committed)
+			o.deps.Input = tc.final
+			o.StopSession()
+			if o.state != StateIdle || bus.Snapshot().State != tc.want {
+				t.Fatalf("state %s, outcome %s, want idle and %s", o.state, bus.Snapshot().State, tc.want)
+			}
+		})
+	}
+}
+
+func TestASROverloadReportsOneFailureAndReturnsIdle(t *testing.T) {
+	// No worker: the fourth submission must displace a real queued window.
+	svc, err := asr.NewASRService(asr.ASRConfig{Provider: asr.ProviderOpenAI, APIKey: "unused"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(svc.Stop)
+	bus := event.NewBus()
+	events, unsubscribe := bus.Subscribe("test", 32)
+	o := NewOrchestrator(Config{}, Dependencies{
+		Audio:  &audio.AudioService{},
+		Merger: merger.NewMergerService(merger.DefaultConfig()),
+		ASR:    svc,
+	})
+	o.SetEventBus(bus)
+	o.state = StateListening
+	for i := 0; i < 6; i++ {
+		o.submitAudioLocked([]float32{0.25}, "test")
+	}
+	if o.pendingASR != 3 {
+		t.Fatalf("pending = %d, want 3 surviving jobs", o.pendingASR)
+	}
+	o.pendingASR = 0 // Simulate successful completion of the surviving jobs.
+	o.StopSession()
+	unsubscribe()
+	failures := 0
+	for e := range events {
+		switch e.Type {
+		case event.TypeError:
+			failures++
+			if e.ErrorCode != "asr_overflow" {
+				t.Fatalf("unexpected error code %q", e.ErrorCode)
+			}
+		case event.TypeDone:
+			t.Fatal("partial session reported success")
+		}
+	}
+	if failures != 1 || o.state != StateIdle || bus.Snapshot().State != event.StateError {
+		t.Fatalf("errors=%d state=%s outcome=%s", failures, o.state, bus.Snapshot().State)
+	}
 }

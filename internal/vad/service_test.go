@@ -9,7 +9,7 @@ import (
 func TestVADService_Integration(t *testing.T) {
 	// Root detection
 	projectRoot, _ := filepath.Abs("../..")
-	libPath := filepath.Join(projectRoot, "third_party/lib/libonnxruntime.so")
+	libPath := filepath.Join(projectRoot, "third_party/lib", runtimeLibName())
 	modelPath := filepath.Join(projectRoot, "models/silero_vad.onnx")
 
 	if _, err := os.Stat(libPath); os.IsNotExist(err) {
