@@ -70,7 +70,7 @@ func TestE2E_VAD_Regression(t *testing.T) {
 		if err := v.ResetState(); err != nil {
 			t.Fatal(err)
 		}
-		// Check acoustic classification separately from wall-clock debounce.
+		// Check acoustic classification separately from the configured speech and silence durations.
 		gate := vad.NewGate(vad.GateConfig{ThresholdStart: 0.5, ThresholdEnd: 0.35})
 		detected := false
 		var peak float32

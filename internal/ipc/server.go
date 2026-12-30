@@ -19,14 +19,19 @@ type Message struct {
 
 // StateInfo defines the state sent to clients
 type StateInfo struct {
-	State       string `json:"state"`
-	Recording   bool   `json:"recording"`
-	Language    string `json:"language"`
-	Provider    string `json:"provider"`
-	Profile     string `json:"profile"`
-	PendingASR  int    `json:"pending_asr,omitempty"`
-	LastError   string `json:"last_error,omitempty"`
-	FocusWindow string `json:"focus_window,omitempty"`
+	State           string `json:"state"`
+	Recording       bool   `json:"recording"`
+	Language        string `json:"language"`
+	Provider        string `json:"provider"`
+	Profile         string `json:"profile"`
+	SessionID       uint64 `json:"session_id"`
+	WindowCount     uint64 `json:"window_count"`
+	FinishedWindows uint64 `json:"finished_windows"`
+	FailedWindows   uint64 `json:"failed_windows"`
+	PendingASR      int    `json:"pending_asr,omitempty"`
+	PendingInput    int    `json:"pending_input,omitempty"`
+	LastError       string `json:"last_error,omitempty"`
+	FocusWindow     string `json:"focus_window,omitempty"`
 }
 
 type Server struct {
@@ -34,7 +39,7 @@ type Server struct {
 	listener   net.Listener
 	accept     sync.WaitGroup
 	handlers   sync.WaitGroup
-	conns      sync.Map // conn -> struct{}
+	conns      sync.Map // *serverConn -> struct{}
 
 	HandleFunc func(msg Message) (interface{}, error)
 }
@@ -69,7 +74,9 @@ func (s *Server) Stop() {
 	os.Remove(s.socketPath)
 	s.accept.Wait()
 	s.conns.Range(func(key, value interface{}) bool {
-		key.(net.Conn).Close()
+		client := key.(*serverConn)
+		client.stop()
+		client.Close()
 		return true
 	})
 	s.handlers.Wait()
@@ -81,20 +88,75 @@ func (s *Server) acceptLoop() {
 		if err != nil {
 			return
 		}
-		s.conns.Store(conn, struct{}{})
-		s.handlers.Go(func() { s.handleConn(conn) })
+		s.serveConn(conn)
 	}
 }
 
-func (s *Server) handleConn(conn net.Conn) {
-	defer func() {
-		conn.Close()
-		s.conns.Delete(conn)
-	}()
+const outboundQueueSize = 128
 
-	dec := json.NewDecoder(conn)
-	enc := json.NewEncoder(conn)
+type serverConn struct {
+	net.Conn
+	out  chan []byte
+	done chan struct{}
+	once sync.Once
+}
 
+func (s *Server) serveConn(conn net.Conn) {
+	c := &serverConn{
+		Conn: conn,
+		out:  make(chan []byte, outboundQueueSize),
+		done: make(chan struct{}),
+	}
+	s.conns.Store(c, struct{}{})
+	s.handlers.Go(func() {
+		defer s.conns.Delete(c)
+		defer c.Close() // Unblock the decoder on a failed write or overflow.
+		defer c.stop()
+		c.writeLoop()
+	})
+	s.handlers.Go(func() { s.handleConn(c) })
+}
+
+func (c *serverConn) stop() {
+	c.once.Do(func() { close(c.done) })
+}
+
+// Never perform socket I/O on the broadcasting goroutine. A lagging subscriber
+// must reconnect instead of silently receiving an incomplete sequence.
+func (c *serverConn) enqueue(raw []byte) bool {
+	select {
+	case <-c.done:
+		return false
+	case c.out <- raw:
+		return true
+	default:
+		c.stop()
+		return false
+	}
+}
+
+func (c *serverConn) writeLoop() {
+	for {
+		select {
+		case <-c.done:
+			return
+		case raw := <-c.out:
+			if raw == nil {
+				return
+			}
+			if err := c.SetWriteDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+				return
+			}
+			if n, err := c.Write(raw); err != nil || n != len(raw) {
+				return
+			}
+		}
+	}
+}
+
+func (s *Server) handleConn(c *serverConn) {
+	defer c.enqueue(nil) // A half-closed command socket may still be awaiting its reply.
+	dec := json.NewDecoder(c)
 	for {
 		var msg Message
 		if err := dec.Decode(&msg); err != nil {
@@ -104,33 +166,30 @@ func (s *Server) handleConn(conn net.Conn) {
 		if s.HandleFunc != nil {
 			resp, err := s.HandleFunc(msg)
 			if err != nil {
-				enc.Encode(map[string]string{"error": err.Error()})
-			} else {
-				enc.Encode(resp)
+				resp = map[string]string{"error": err.Error()}
+			}
+			raw, err := json.Marshal(resp)
+			if err != nil || !c.enqueue(append(raw, '\n')) {
+				return
 			}
 		}
 	}
 }
 
-// Broadcast sends an event to all connected clients
+// Broadcast sends an event to all connected clients.
 func (s *Server) Broadcast(event string, data interface{}) {
-	payload, _ := json.Marshal(data)
-	msg := Message{
-		Event: event,
-		Data:  payload,
+	payload, err := json.Marshal(data)
+	if err != nil {
+		return
 	}
-	raw, _ := json.Marshal(msg)
+	raw, err := json.Marshal(Message{Event: event, Data: payload})
+	if err != nil {
+		return
+	}
 	raw = append(raw, '\n')
 
 	s.conns.Range(func(key, value interface{}) bool {
-		conn := key.(net.Conn)
-		go func(c net.Conn) {
-			// Set a short deadline for the write to avoid blocking the goroutine forever
-			c.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
-			c.Write(raw)
-			// Clear deadline
-			c.SetWriteDeadline(time.Time{})
-		}(conn)
+		key.(*serverConn).enqueue(raw)
 		return true
 	})
 }

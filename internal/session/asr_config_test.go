@@ -20,13 +20,13 @@ func TestASRProviderStaysFixedUntilIdle(t *testing.T) {
 	for _, state := range []State{StateListening, StateProcessing, StateIdle} {
 		o.state = state
 		if state == StateIdle {
-			o.pendingASR = 1
+			o.outstanding = []uint64{1}
 		}
 		if err := o.ConfigureASR(next); err == nil || o.GetIPCState().Provider != cfg.Provider {
 			t.Fatalf("provider changed while busy in %s", state)
 		}
 	}
-	o.pendingASR = 0
+	o.outstanding = nil
 	if err := o.ConfigureASR(next); err != nil || o.GetIPCState().Provider != next.Provider {
 		t.Fatalf("idle switch failed: %v", err)
 	}

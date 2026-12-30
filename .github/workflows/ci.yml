@@ -43,7 +43,7 @@ jobs:
 
       - name: Test tray and concurrent state changes
         run: |
-          go test -race -tags "nohook,tinyasr,no_whisper,tray" ./internal/cli/tray ./internal/ipc ./internal/audio ./internal/input ./internal/asr ./internal/session ./internal/merger ./pkg/config
+          go test -race -tags "nohook,tinyasr,no_whisper,tray" ./internal/cli/tray ./internal/ipc ./internal/audio ./internal/input ./internal/cli ./internal/vad ./internal/asr ./internal/session ./internal/merger ./pkg/config
 
       - name: Vet
         run: make vet BUILD_TAGS=nohook
@@ -63,7 +63,7 @@ jobs:
       - name: Verify optional Whisper build and local engine switching
         run: |
           make WITH_WHISPER=1 deps build BUILD_TAGS=nohook
-          make WITH_WHISPER=1 test-speech BUILD_TAGS=nohook
+          make WITH_WHISPER=1 test-speech compare-asr BUILD_TAGS=nohook
 
 
   macos:

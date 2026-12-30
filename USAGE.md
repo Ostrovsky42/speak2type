@@ -20,21 +20,16 @@ Running `speak2type` without arguments prints CLI usage/info. For daemon-only st
 
 ## 🎭 Operation Profiles
 
-Speak2Type features specialized behavior profiles to match your workflow.
+Select a profile while idle. Both profiles insert each complete speech window as soon as recognition finishes. They keep the microphone running until you stop. The thresholds count recorded audio even when the CPU or desktop is busy.
 
-### 🖋️ Dictation (Default)
-Optimized for writing long texts, emails, or articles.
-- **VAD**: Conservative (waits longer for you to finish).
-- **Silence Timeout**: 3.0 seconds.
-- **Text Stability**: High (waits for more context before "typing" words).
-- **Use case**: Writing this documentation.
+| Profile | Speech onset | Trailing silence | Start probability |
+| --- | ---: | ---: | ---: |
+| Dictation (default) | 300 ms | 500 ms | 0.50 |
+| Commands | 200 ms | 350 ms | 0.55 |
 
-### ⚡ Commands
-Optimized for fast system control and short snippets.
-- **VAD**: Aggressive (reacts instantly to pauses).
-- **Silence Timeout**: 1.5 seconds.
-- **Text Stability**: Fast (types words as soon as they are likely correct).
-- **Use case**: Terminal commands, IDE navigation, chat replies.
+The Dictation profile reads `vad.threshold`, `vad.min_speech_duration_ms` and `vad.min_silence_duration_ms` at startup. Restart to apply changes. Durations accept 0 to 7000 ms. The gate works on full 32 ms frames, so transitions round up to a frame boundary. Silero must be enabled.
+
+The editor captured at recording start stays the target through the last paste. While the status is Processing, pending recognition and input finish before a new recording can start. A failed input suspends automatic pasting for the remainder of that recording. If you see an error, verify the text before repeating a phrase. To check recognition without touching the clipboard, run `./bin/speak2type run --asr-provider tinyasr --dry-run` in the foreground.
 
 ---
 

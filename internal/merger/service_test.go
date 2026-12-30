@@ -11,14 +11,10 @@ func TestProcessFinalWindowPreservesIndependentSpeech(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			svc := NewMergerService(DefaultConfig())
-			if committed, pending := svc.ProcessFinalWindow(tc.first); committed != "" || pending != tc.first {
-				t.Fatalf("first window = (%q, %q)", committed, pending)
-			}
-			if committed, pending := svc.ProcessFinalWindow(tc.second); committed != tc.first || pending != tc.second {
-				t.Fatalf("second window = (%q, %q)", committed, pending)
-			}
-			if got := svc.Flush(); got != tc.second {
-				t.Fatalf("Flush() = %q, want %q", got, tc.second)
+			for _, phrase := range []string{tc.first, tc.second} {
+				if got := svc.ProcessFinalWindow(phrase); got != phrase {
+					t.Fatalf("committed %q, want %q", got, phrase)
+				}
 			}
 			if got := svc.Flush(); got != "" {
 				t.Fatalf("duplicate flush: %q", got)
@@ -34,15 +30,15 @@ func TestProcessFinalWindowSilenceAndReset(t *testing.T) {
 	svc := NewMergerService(DefaultConfig())
 	svc.ProcessFinalWindow("Первая.")
 	svc.ProcessFinalWindow("Вторая.")
-	if committed, pending := svc.ProcessFinalWindow("  "); committed != "" || pending != "Вторая." {
-		t.Fatalf("silence changed pending window: (%q, %q)", committed, pending)
+	if got := svc.ProcessFinalWindow("  "); got != "" || svc.GetCommitted() != "Первая. Вторая." {
+		t.Fatalf("silence changed committed text: %q", svc.GetCommitted())
 	}
 	svc.Reset()
 	if got := svc.GetCommitted(); got != "" {
 		t.Fatalf("previous session retained: %q", got)
 	}
-	if committed, pending := svc.ProcessFinalWindow("Новая."); committed != "" || pending != "Новая." {
-		t.Fatalf("first window after reset = (%q, %q)", committed, pending)
+	if got := svc.ProcessFinalWindow(" Новая. "); got != "Новая." {
+		t.Fatalf("first window after reset = %q", got)
 	}
 }
 

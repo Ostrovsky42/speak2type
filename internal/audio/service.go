@@ -277,6 +277,11 @@ func (a *AudioService) SnapshotLatest(sampleCount int) []float32 {
 	return a.ringBuffer.SnapshotLatest(sampleCount)
 }
 
+// Available reports the number of unread samples without taking a snapshot.
+func (a *AudioService) Available() int {
+	return a.ringBuffer.Available()
+}
+
 // Read consumes samples from the buffer.
 // Returns number of samples read.
 func (a *AudioService) Read(out []float32) int {

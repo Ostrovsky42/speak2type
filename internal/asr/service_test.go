@@ -64,12 +64,13 @@ func TestServiceLifecycle(t *testing.T) {
 			t.Fatal("accepted empty job without a matching completion")
 		}
 
+		capacity := cap(s.jobs)
 		s.Start()
 		s.Start()
 		window := AudioWindow{Samples: []float32{1}}
-		for i := 0; i < cap(s.jobs)+2; i++ {
+		for i := 0; i < capacity+2; i++ {
 			dropped, err := s.Submit(window)
-			if err != nil || dropped != max(0, i-cap(s.jobs)) {
+			if err != nil || dropped != max(0, i-capacity) {
 				t.Fatalf("submit %d: dropped=%d, err=%v", i, dropped, err)
 			}
 			synctest.Wait()
@@ -119,6 +120,80 @@ func TestStopWhileReloading(t *testing.T) {
 		s.Stop()
 		if current.closes != 1 || next.closes != 1 {
 			t.Fatalf("close counts: current=%d, next=%d", current.closes, next.closes)
+		}
+	})
+}
+
+type trackedProvider struct {
+	release chan struct{}
+	err     error
+}
+
+func (p *trackedProvider) Transcribe(ctx context.Context, samples []float32) (string, error) {
+	switch samples[0] {
+	case 1:
+		select {
+		case <-p.release:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	case 3:
+		return "", p.err
+	case 4:
+		return "", nil // Silence still completes a specific window.
+	}
+	return "text", nil
+}
+
+func TestSubmitTrackedEvictionAndCompletions(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := &trackedProvider{release: make(chan struct{}), err: errors.New("decode failure")}
+		s := newService(DefaultConfig(), p)
+		defer s.Stop()
+		windows := []AudioWindow{
+			{SessionID: 71, WindowID: 1, Samples: []float32{1}},
+			{SessionID: 71, WindowID: 2, Samples: []float32{2}},
+			{SessionID: 72, WindowID: 1, Samples: []float32{3}},
+			{SessionID: 72, WindowID: 2, Samples: []float32{4}},
+			{SessionID: 72, WindowID: 3, Samples: []float32{5}},
+		}
+		for i, window := range windows {
+			if i == 3 {
+				// The worker claims the first job from the full queue and
+				// blocks in inference. The next submission must fit.
+				s.Start()
+				synctest.Wait()
+			}
+			evicted, err := s.SubmitTracked(window)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if i < 4 {
+				if evicted != nil {
+					t.Fatalf("unexpected eviction on submission %d: %+v", i, evicted)
+				}
+			} else if evicted == nil || evicted.SessionID != 71 || evicted.WindowID != 2 || evicted.Samples[0] != 2 {
+				t.Fatalf("wrong eviction: %+v", evicted)
+			}
+		}
+		close(p.release)
+		synctest.Wait()
+		for _, i := range []int{0, 2, 3, 4} {
+			got := <-s.Results()
+			want := windows[i]
+			if got.SessionID != want.SessionID || got.WindowID != want.WindowID {
+				t.Fatalf("got %d/%d, want %d/%d", got.SessionID, got.WindowID, want.SessionID, want.WindowID)
+			}
+			if i == 2 {
+				if !errors.Is(got.Error, p.err) {
+					t.Fatalf("missing provider error: %v", got.Error)
+				}
+			} else if got.Error != nil || (got.Text == "") != (i == 3) {
+				t.Fatalf("unexpected completion: %+v", got)
+			}
+		}
+		if len(s.Results()) != 0 {
+			t.Fatal("evicted window produced a completion")
 		}
 	})
 }

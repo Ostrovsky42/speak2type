@@ -1,8 +1,10 @@
 package input
 
 import (
+	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -21,6 +23,11 @@ func TestDryRunDoesNotRequireOrActivateADesktop(t *testing.T) {
 	}
 	if err := injector.Paste("test", true); err != nil {
 		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := injector.PasteContext(ctx, "test", true); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled dry run: %v", err)
 	}
 }
 
@@ -71,7 +78,7 @@ func TestPasteSafety(t *testing.T) {
 				down:   key("D", "down failure"),
 				tap:    key("V", "tap failure"),
 				up:     key("U", "up failure"),
-				sleep: func(delay time.Duration) {
+				sleep: func(_ context.Context, delay time.Duration) {
 					switch {
 					case delay == cfg.SettleDelay && (tc.name == "focus during settle" || cfg.DisableFocusGuard):
 						active = false
@@ -84,10 +91,59 @@ func TestPasteSafety(t *testing.T) {
 					}
 				},
 			}
-			err := ops.paste(cfg, "dictation", tc.name != "restore disabled")
+			err := ops.paste(t.Context(), cfg, "dictation", tc.name != "restore disabled")
 			if (err != nil) != tc.wantErr || keys != tc.wantKeys || clipboard != tc.wantClipboard {
 				t.Fatalf("keys=%q clipboard=%q err=%v", keys, clipboard, err)
 			}
+		})
+	}
+}
+
+func TestCancelPasteBeforeShortcut(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		focus    time.Duration
+		cancelAt time.Duration
+		newCopy  bool
+		wantKeys string
+	}{
+		{"focus delay", time.Hour, 0, false, ""},
+		{"settle delay", 0, 0, false, ""},
+		{"new clipboard during settle", 0, 0, true, ""},
+		{"modifier held", 0, 2 * time.Millisecond, false, "DU"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				keys, clipboard := "", "original"
+				ops := pasteOps{
+					read:   func() (string, error) { return clipboard, nil },
+					write:  func(s string) error { clipboard = s; return nil },
+					active: func() bool { return true },
+					down:   func(string) error { keys += "D"; return nil },
+					tap:    func(string) error { keys += "V"; return nil },
+					up:     func(string) error { keys += "U"; return nil },
+					sleep:  pasteDelay,
+				}
+				cfg := Config{FocusDelay: tc.focus, SettleDelay: time.Millisecond}
+				done := make(chan error, 1)
+				go func() { done <- ops.paste(ctx, cfg, "dictation", true) }()
+				time.Sleep(tc.cancelAt)
+				synctest.Wait()
+				wantClipboard := "original"
+				if tc.newCopy {
+					clipboard, wantClipboard = "new", "new"
+				}
+				now := time.Now()
+				cancel()
+				if err := <-done; !errors.Is(err, context.Canceled) {
+					t.Fatalf("paste: %v", err)
+				}
+				if elapsed := time.Since(now); elapsed != 0 || keys != tc.wantKeys || clipboard != wantClipboard {
+					t.Fatalf("cancel took %v, keys=%q clipboard=%q", elapsed, keys, clipboard)
+				}
+			})
 		})
 	}
 }

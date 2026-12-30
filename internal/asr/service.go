@@ -4,22 +4,27 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 )
 
 // AudioWindow represents a chunk of audio to be transcribed.
 type AudioWindow struct {
-	Samples []float32 // 16kHz, mono
+	SessionID uint64
+	WindowID  uint64
+	Samples   []float32 // 16kHz, mono
 }
 
 // TranscriptionChunk represents the result of transcription.
 type TranscriptionChunk struct {
-	Text     string
-	Language string // "ru", "en", "uk", "auto"
-	StartSec float32
-	EndSec   float32
-	Prob     float32
-	Error    error
+	SessionID uint64
+	WindowID  uint64
+	Text      string
+	Language  string // "ru", "en", "uk", "auto"
+	StartSec  float32
+	EndSec    float32
+	Prob      float32
+	Error     error
 }
 
 // ASRService handles speech recognition through a pluggable provider.
@@ -29,17 +34,17 @@ type ASRService struct {
 	config   ASRConfig
 	provider Provider
 
-	// Worker channels
-	jobs    chan AudioWindow
-	results chan TranscriptionChunk
-
-	// Admission never waits for the provider lock held during inference.
+	// Dequeue and eviction share one lock, never held during inference.
 	admission sync.Mutex
-	started   bool
-	stopOnce  sync.Once
-	ctx       context.Context
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
+	ready     *sync.Cond
+	jobs      []AudioWindow
+	results   chan TranscriptionChunk
+
+	started  bool
+	stopOnce sync.Once
+	ctx      context.Context
+	cancel   context.CancelFunc
+	wg       sync.WaitGroup
 }
 
 // NewASRService creates and initializes the ASR service.
@@ -56,14 +61,16 @@ func NewASRService(config ASRConfig) (*ASRService, error) {
 
 func newService(config ASRConfig, provider Provider) *ASRService {
 	serviceCtx, cancel := context.WithCancel(context.Background())
-	return &ASRService{
+	s := &ASRService{
 		config:   config,
 		provider: provider,
-		jobs:     make(chan AudioWindow, 3),
+		jobs:     make([]AudioWindow, 0, 3),
 		results:  make(chan TranscriptionChunk, 10),
 		ctx:      serviceCtx,
 		cancel:   cancel,
 	}
+	s.ready = sync.NewCond(&s.admission)
+	return s
 }
 
 // Start launches at most one worker for the lifetime of the service.
@@ -83,6 +90,8 @@ func (s *ASRService) Stop() {
 	s.stopOnce.Do(func() {
 		s.admission.Lock()
 		s.cancel()
+		s.jobs = nil
+		s.ready.Broadcast()
 		s.admission.Unlock()
 		s.wg.Wait()
 
@@ -91,10 +100,6 @@ func (s *ASRService) Stop() {
 		s.provider = nil
 		s.mu.Unlock()
 
-		close(s.jobs)
-		for range s.jobs {
-			// Discard queued audio after cancellation.
-		}
 		close(s.results)
 	})
 }
@@ -105,38 +110,40 @@ func releaseProvider(provider Provider) {
 	}
 }
 
-// Submit adds an audio window to the processing queue.
-// If the queue is full, it drops the OLDEST item to maintain real-time responsiveness.
-// This is a non-blocking call and returns how many queued windows were dropped.
+// Submit reports the number of queued windows displaced by this submission.
 func (s *ASRService) Submit(window AudioWindow) (dropped int, err error) {
+	evicted, err := s.SubmitTracked(window)
+	if evicted != nil {
+		return 1, err
+	}
+	return 0, err
+}
+
+// SubmitTracked never waits for inference or queue capacity. It returns the
+// exact oldest pending window displaced by this submission, if any.
+func (s *ASRService) SubmitTracked(window AudioWindow) (evicted *AudioWindow, err error) {
 	s.admission.Lock()
 	defer s.admission.Unlock()
 	if err := s.ctx.Err(); err != nil {
-		return 0, err
+		return nil, err
 	}
 	if len(window.Samples) == 0 {
-		return 0, errors.New("empty ASR audio window")
+		return nil, errors.New("empty ASR audio window")
 	}
-	select {
-	case s.jobs <- window:
-		return 0, nil
-	default:
+	if len(s.jobs) == cap(s.jobs) {
+		oldest := s.popLocked()
+		evicted = &oldest
 	}
+	s.jobs = append(s.jobs, window)
+	s.ready.Signal()
+	return evicted, nil
+}
 
-	// Queue is full. Drop oldest queued item.
-	select {
-	case <-s.jobs:
-		dropped = 1
-	default:
-	}
-
-	// Try push again
-	select {
-	case s.jobs <- window:
-		return dropped, nil
-	default:
-		return dropped, errors.New("queue full, dropped oldest but still failed to push")
-	}
+// popLocked removes one window and clears its sample reference in the queue.
+func (s *ASRService) popLocked() AudioWindow {
+	window := s.jobs[0]
+	s.jobs = slices.Delete(s.jobs, 0, 1)
+	return window
 }
 
 // Results returns the channel with transcription results.
@@ -145,13 +152,18 @@ func (s *ASRService) Results() <-chan TranscriptionChunk {
 }
 
 func (s *ASRService) workerLoop() {
-	for s.ctx.Err() == nil {
-		select {
-		case <-s.ctx.Done():
-			return
-		case window := <-s.jobs:
-			s.processWindow(window)
+	for {
+		s.admission.Lock()
+		for len(s.jobs) == 0 && s.ctx.Err() == nil {
+			s.ready.Wait()
 		}
+		if s.ctx.Err() != nil {
+			s.admission.Unlock()
+			return
+		}
+		window := s.popLocked()
+		s.admission.Unlock()
+		s.processWindow(window)
 	}
 }
 
@@ -174,14 +186,16 @@ func (s *ASRService) processWindow(window AudioWindow) {
 
 	// Count every completion (including errors and silence) until shutdown.
 	result := TranscriptionChunk{
-		Text:     text,
-		Language: languageMode,
-		StartSec: 0,
-		EndSec:   float32(len(window.Samples)) / float32(sampleRate),
-		Prob:     1.0,
+		SessionID: window.SessionID,
+		WindowID:  window.WindowID,
+		Language:  languageMode,
+		EndSec:    float32(len(window.Samples)) / float32(sampleRate),
 	}
 	if err != nil {
-		result = TranscriptionChunk{Error: fmt.Errorf("processing failed: %w", err)}
+		result.Error = fmt.Errorf("processing failed: %w", err)
+	} else {
+		result.Text = text
+		result.Prob = 1
 	}
 	select {
 	case s.results <- result:

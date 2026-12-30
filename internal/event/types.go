@@ -35,6 +35,8 @@ const (
 	TypeTranscriptionFinished Type = "transcription_finished"
 	TypeInjectionStarted      Type = "injection_started"
 	TypeInjectionFinished     Type = "injection_finished"
+	TypeWindowFinished        Type = "window_finished"
+	TypeSessionFailed         Type = "session_failed"
 	TypeDone                  Type = "done"
 	TypeError                 Type = "error"
 	TypeSubscriberDropped     Type = "subscriber_dropped"
@@ -48,6 +50,9 @@ type Event struct {
 	Level Level     `json:"level"`
 	State State     `json:"state"`
 
+	SessionID uint64 `json:"session_id,omitempty"`
+	WindowID  uint64 `json:"window_id,omitempty"`
+	Outcome   string `json:"outcome,omitempty"`
 	TextLen   int    `json:"text_len,omitempty"`
 	Hotkey    string `json:"hotkey,omitempty"`
 	ErrorCode string `json:"error_code,omitempty"`

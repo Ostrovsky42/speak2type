@@ -63,7 +63,8 @@ func (p *LocalProvider) Transcribe(ctx context.Context, samples []float32) (stri
 	params.SetPrintRealtime(false)
 	params.SetPrintTimestamps(false)
 	params.SetTranslate(false)
-	params.SetNoContext(false)
+	// Each complete window stands alone, including the first of a new session.
+	params.SetNoContext(true)
 
 	langID := -1
 	if languageMode != "" && languageMode != "auto" {

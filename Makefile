@@ -137,7 +137,7 @@ endif
 
 # Exercise the real ASR worker with pinned public speech recordings in CI.
 # Ordinary local unit tests stay offline after make deps.
-.PHONY: test-speech speech-fixture
+.PHONY: test-speech speech-fixture compare-asr
 speech-fixture:
 	@mkdir -p testdata/tinyasr
 	curl -fsSL --retry 3 "https://raw.githubusercontent.com/ggml-org/whisper.cpp/19ceec8eac980403b714d603e5ca31653cd42a3f/samples/jfk.wav" -o testdata/tinyasr/jfk.wav
@@ -148,7 +148,16 @@ speech-fixture:
 	@echo "aebebc62ca0dd8567a96b2d372f644d738b0c3e9245351cadb0bf5c04aa33f80  testdata/tinyasr/uk.wav" | shasum -a 256 -c -
 
 test-speech: check-env speech-fixture
-	SPEAK2TYPE_TEST_SPEECH=testdata/tinyasr go test $(GO_TAG_FLAGS) -count=1 -v -run '^TestTinyASRSpeech$$' ./internal/e2e
+	SPEAK2TYPE_TEST_SPEECH=testdata/tinyasr go test $(GO_TAG_FLAGS) -count=1 -v -run '^TestTinyASRSpeech(Pipeline)?$$' ./internal/e2e
+
+ifeq ($(WITH_WHISPER),1)
+compare-asr: check-env speech-fixture
+	SPEAK2TYPE_TEST_SPEECH=testdata/tinyasr go test $(GO_TAG_FLAGS) -count=1 -v -timeout 15m -run '^TestCompareASR(Metrics)?$$' ./internal/e2e
+else
+compare-asr:
+	@echo "Build both engines with make WITH_WHISPER=1 deps compare-asr" >&2
+	@exit 1
+endif
 
 ifeq ($(GITHUB_ACTIONS),true)
 test: speech-fixture

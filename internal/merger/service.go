@@ -45,21 +45,17 @@ func NewMergerService(config Config) *MergerService {
 	}
 }
 
-// ProcessFinalWindow queues one completed utterance and commits the previous
-// one. Disjoint windows can legitimately repeat words or entire sentences.
-func (m *MergerService) ProcessFinalWindow(text string) (string, string) {
+// ProcessFinalWindow commits a complete, disjoint utterance immediately.
+// Identical adjacent phrases are valid. Only Process handles rolling hypotheses.
+func (m *MergerService) ProcessFinalWindow(text string) string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	text = strings.TrimSpace(text)
-	if text == "" {
-		return "", m.formatTokens(m.tentativeText)
+	if text != "" {
+		m.committedText = append(m.committedText, text)
 	}
-	committed := m.flushLocked()
-	// Keep the window intact, including internal whitespace and line breaks.
-	m.tentativeText = append(m.tentativeText, text)
-	m.stability = append(m.stability, 0)
-	return committed, text
+	return text
 }
 
 // Process receives a rolling hypothesis overlapping the preceding audio.

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -112,6 +113,12 @@ func RunSession(args []string) int {
 		cfg = config.Default()
 	}
 
+	gateConfig, err := startupGateConfig(cfg.VAD)
+	if err != nil {
+		fmt.Printf("Invalid VAD configuration: %v\n", err)
+		return 1
+	}
+
 	var cfgValue atomic.Value
 	cfgValue.Store(cfg)
 
@@ -213,7 +220,7 @@ func RunSession(args []string) int {
 	}
 	defer vadSvc.Close()
 
-	gate := vad.NewGate(vad.DefaultGateConfig())
+	gate := vad.NewGate(gateConfig)
 
 	buildASRConfig := func(source *config.Config) asr.ASRConfig {
 		base := asr.DefaultConfig()
@@ -342,7 +349,9 @@ func RunSession(args []string) int {
 		Gate:   gate,
 		ASR:    asrSvc,
 		Merger: mergerSvc,
-		Input:  inputSvc,
+	}
+	if inputSvc != nil {
+		deps.Input = inputSvc
 	}
 
 	orchConfig := session.Config{
@@ -398,6 +407,12 @@ func RunSession(args []string) int {
 			next.LanguageMode = lang
 			saved.ASR.LanguageMode = lang
 		case "reload_config":
+			if !params.KeysOnly && saved.VAD != cfg.VAD {
+				if _, err := startupGateConfig(saved.VAD); err != nil {
+					return nil, err
+				}
+				log.Print("VAD settings changed, restart required to apply")
+			}
 			if params.KeysOnly {
 				next = asrSvc.Config()
 				next.OpenAIAPIKey = saved.ASR.OpenAIAPIKey
@@ -435,7 +450,7 @@ func RunSession(args []string) int {
 			}, nil
 		case "toggle":
 			err := orch.Toggle()
-			if err != nil {
+			if err != nil && !errors.Is(err, session.ErrProcessing) {
 				bus.Publish(event.Event{
 					Type:      event.TypeError,
 					Level:     event.LevelError,
@@ -449,11 +464,8 @@ func RunSession(args []string) int {
 		case "set_provider", "set_lang", "reload_config":
 			return changeSettings(msg)
 		case "set_profile":
-			var p struct {
-				Profile string `json:"profile"`
-			}
-			if err := json.Unmarshal(msg.Params, &p); err == nil {
-				orch.SetProfile(session.ProfileType(p.Profile))
+			if err := setSessionProfile(msg.Params, orch.SetProfile); err != nil {
+				return nil, err
 			}
 			return orch.GetIPCState(), nil
 		case "quit":
@@ -528,10 +540,10 @@ func RunSession(args []string) int {
 					state := orch.GetIPCState()
 					if isDaemon {
 						if ticks%10 == 0 {
-							fmt.Printf("⏳ Processing... elapsed=%s pending=%d\n", elapsed, state.PendingASR)
+							fmt.Printf("⏳ Processing... elapsed=%s %s\n", elapsed, formatProgress(state))
 						}
 					} else {
-						fmt.Printf("\r\033[K%s Processing... %s pending=%d", frames[ticks%len(frames)], elapsed, state.PendingASR)
+						fmt.Printf("\r\033[K%s Processing... %s %s", frames[ticks%len(frames)], elapsed, formatProgress(state))
 					}
 				}
 			}
@@ -551,14 +563,12 @@ func RunSession(args []string) int {
 				}
 				fmt.Printf("\n🔄 State -> %s\n", evt.State)
 			case session.EventFullText:
-				stopProcessingProgress()
 				if isDaemon {
 					fmt.Printf("\nTranscription update (%d bytes)\n", len(evt.Text))
 				} else {
-					fmt.Printf("\r\033[K📝 %s", evt.Text)
+					fmt.Printf("\r\033[K📝 %s\n", evt.Text)
 				}
 			case session.EventError:
-				stopProcessingProgress()
 				if !isDaemon && evt.Text != "" {
 					fmt.Printf("\n⚠️  Injection Blocked: %v (text: %q)\n", evt.Error, evt.Text)
 				} else {
@@ -569,35 +579,21 @@ func RunSession(args []string) int {
 	}()
 
 	// 8. Hotkey Listener (F8)
-	var toggleMu sync.Mutex
 	toggleFunc := func() {
-		toggleMu.Lock()
-		defer toggleMu.Unlock()
-
-		st := orch.GetIPCState()
-		switch st.State {
-		case "idle":
-			fmt.Println("\n▶️  [Hotkey] Starting Session...")
-			if err := orch.StartSession(session.ModeContinuous); err != nil {
-				fmt.Printf("Failed: %v\n", err)
-				bus.Publish(event.Event{
-					Type:      event.TypeError,
-					Level:     event.LevelError,
-					State:     event.StateError,
-					ErrorCode: "session_start_failed",
-					Message:   err.Error(),
-					Hint:      "wait for processing to finish or check audio device",
-				})
-			}
-		case "listening":
-			fmt.Println("\n⏹️  [Hotkey] Stopping Session...")
-			orch.StopSession()
-		case "processing":
-			if st.PendingASR > 0 {
-				fmt.Printf("\n⏳  [Hotkey] Still processing... (%d pending)\n", st.PendingASR)
-			} else {
-				fmt.Println("\n⏳  [Hotkey] Still processing... please wait")
-			}
+		err := orch.Toggle()
+		switch {
+		case errors.Is(err, session.ErrProcessing):
+			fmt.Printf("\n⏳  [Hotkey] Still processing... %s\n", formatProgress(orch.GetIPCState()))
+		case err != nil:
+			fmt.Printf("Failed: %v\n", err)
+			bus.Publish(event.Event{
+				Type:      event.TypeError,
+				Level:     event.LevelError,
+				State:     event.StateError,
+				ErrorCode: "session_start_failed",
+				Message:   err.Error(),
+				Hint:      "check microphone access and retry",
+			})
 		}
 	}
 
@@ -653,6 +649,47 @@ func RunSession(args []string) int {
 			toggleFunc()
 		}
 	}
+}
+
+func startupGateConfig(cfg config.VADConfig) (vad.GateConfig, error) {
+	if !cfg.Enabled {
+		return vad.GateConfig{}, fmt.Errorf("vad.enabled=false is unsupported, Speak2Type requires Silero VAD")
+	}
+	if !(cfg.Threshold > 0 && cfg.Threshold <= 1) {
+		return vad.GateConfig{}, fmt.Errorf("vad.threshold must be greater than 0 and at most 1")
+	}
+	if cfg.MinSpeechDurationMS < 0 || cfg.MinSpeechDurationMS > 7000 {
+		return vad.GateConfig{}, fmt.Errorf("vad.min_speech_duration_ms must be between 0 and 7000")
+	}
+	if cfg.MinSilenceDurationMS < 0 || cfg.MinSilenceDurationMS > 7000 {
+		return vad.GateConfig{}, fmt.Errorf("vad.min_silence_duration_ms must be between 0 and 7000")
+	}
+	// Keep the usual 0.15 hysteresis gap, narrowing it for low thresholds.
+	return vad.GateConfig{
+		ThresholdStart:     cfg.Threshold,
+		ThresholdEnd:       max(cfg.Threshold-0.15, cfg.Threshold/2),
+		MinSpeechDuration:  time.Duration(cfg.MinSpeechDurationMS) * time.Millisecond,
+		MinSilenceDuration: time.Duration(cfg.MinSilenceDurationMS) * time.Millisecond,
+	}, nil
+}
+
+func setSessionProfile(raw json.RawMessage, set func(session.ProfileType) error) error {
+	var params struct {
+		Profile string `json:"profile"`
+	}
+	if err := json.Unmarshal(raw, &params); err != nil {
+		return fmt.Errorf("invalid set_profile parameters: %w", err)
+	}
+	profile := strings.TrimSpace(params.Profile)
+	if profile == "" {
+		return fmt.Errorf("profile is required")
+	}
+	return set(session.ProfileType(profile))
+}
+
+func formatProgress(state ipc.StateInfo) string {
+	return fmt.Sprintf("session_id=%d windows=%d/%d pending_asr=%d pending_input=%d",
+		state.SessionID, state.FinishedWindows, state.WindowCount, state.PendingASR, state.PendingInput)
 }
 
 func startLogSubscriber(bus *event.Bus, levelFn func() logging.Level) {
@@ -760,6 +797,15 @@ func formatEvent(evt event.Event) string {
 		"event=" + string(evt.Type),
 		"state=" + string(evt.State),
 		fmt.Sprintf("id=%d", evt.ID),
+	}
+	if evt.SessionID != 0 {
+		fields = append(fields, fmt.Sprintf("session_id=%d", evt.SessionID))
+	}
+	if evt.WindowID != 0 {
+		fields = append(fields, fmt.Sprintf("window_id=%d", evt.WindowID))
+	}
+	if evt.Outcome != "" {
+		fields = append(fields, "outcome="+evt.Outcome)
 	}
 	if evt.Hotkey != "" {
 		fields = append(fields, fmt.Sprintf("hotkey=%q", evt.Hotkey))

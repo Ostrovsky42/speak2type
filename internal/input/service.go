@@ -1,6 +1,7 @@
 package input
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -142,8 +143,17 @@ func (s *KeyboardInjector) Type(text string) error {
 // Paste uses clipboard + Ctrl/Cmd+V to inject text instantly.
 // Accepts restoreClipboard boolean to optionally preserve user's clipboard.
 func (s *KeyboardInjector) Paste(text string, restoreClipboard bool) error {
+	return s.PasteContext(context.Background(), text, restoreClipboard)
+}
+
+// PasteContext allows cancellation until V is pressed. After that point the
+// target still needs time to read the clipboard before it can be restored.
+func (s *KeyboardInjector) PasteContext(ctx context.Context, text string, restoreClipboard bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	if s.conf.DryRun {
 		log.Printf("[DRY-RUN] Would paste %d bytes (restore=%v)", len(text), restoreClipboard)
@@ -161,9 +171,9 @@ func (s *KeyboardInjector) Paste(text string, restoreClipboard bool) error {
 		down:   func(k string) error { return robotgo.KeyDown(k) },
 		tap:    func(k string) error { return robotgo.KeyTap(k) },
 		up:     func(k string) error { return robotgo.KeyUp(k) },
-		sleep:  time.Sleep,
+		sleep:  pasteDelay,
 	}
-	return ops.paste(s.conf, text, restoreClipboard)
+	return ops.paste(ctx, s.conf, text, restoreClipboard)
 }
 
 type pasteOps struct {
@@ -171,14 +181,24 @@ type pasteOps struct {
 	write         func(string) error
 	active        func() bool
 	down, tap, up func(string) error
-	sleep         func(time.Duration)
+	sleep         func(context.Context, time.Duration)
+}
+
+func pasteDelay(ctx context.Context, delay time.Duration) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(delay):
+	}
 }
 
 // Clipboard APIs provide no atomic compare-and-swap. Check ownership as
 // late as possible, both before the shortcut and before restoring the text.
-func (ops pasteOps) paste(cfg Config, text string, restore bool) (err error) {
+func (ops pasteOps) paste(ctx context.Context, cfg Config, text string, restore bool) (err error) {
 	if cfg.FocusDelay > 0 {
-		ops.sleep(cfg.FocusDelay)
+		ops.sleep(ctx, cfg.FocusDelay)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if !cfg.DisableFocusGuard && !ops.active() {
 		return errors.New("paste cancelled: target window changed")
@@ -189,6 +209,9 @@ func (ops pasteOps) paste(cfg Config, text string, restore bool) (err error) {
 		if err != nil {
 			return fmt.Errorf("save clipboard: %w", err)
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if err := ops.write(text); err != nil {
 		return fmt.Errorf("write clipboard: %w", err)
@@ -201,7 +224,7 @@ func (ops pasteOps) paste(cfg Config, text string, restore bool) (err error) {
 				if cfg.PasteDelay <= 0 {
 					cfg.PasteDelay = 700 * time.Millisecond
 				}
-				ops.sleep(cfg.PasteDelay)
+				ops.sleep(context.Background(), cfg.PasteDelay)
 			}
 			current, readErr := ops.read()
 			if readErr != nil {
@@ -217,8 +240,11 @@ func (ops pasteOps) paste(cfg Config, text string, restore bool) (err error) {
 	if cfg.SettleDelay <= 0 {
 		cfg.SettleDelay = 150 * time.Millisecond
 	}
-	ops.sleep(cfg.SettleDelay)
+	ops.sleep(ctx, cfg.SettleDelay)
 	check := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		current, err := ops.read()
 		if err != nil {
 			return fmt.Errorf("verify clipboard: %w", err)
@@ -229,7 +255,7 @@ func (ops pasteOps) paste(cfg Config, text string, restore bool) (err error) {
 		if !cfg.DisableFocusGuard && !ops.active() {
 			return errors.New("paste cancelled: target window changed")
 		}
-		return nil
+		return ctx.Err()
 	}
 	if err := check(); err != nil {
 		return err
@@ -247,7 +273,7 @@ func (ops pasteOps) paste(cfg Config, text string, restore bool) (err error) {
 	if err := ops.down(modifier); err != nil {
 		return fmt.Errorf("press paste modifier: %w", err)
 	}
-	ops.sleep(20 * time.Millisecond)
+	ops.sleep(ctx, 20*time.Millisecond)
 	if err := check(); err != nil {
 		return err
 	}
@@ -255,7 +281,7 @@ func (ops pasteOps) paste(cfg Config, text string, restore bool) (err error) {
 	if err := ops.tap("v"); err != nil {
 		return fmt.Errorf("press paste key: %w", err)
 	}
-	ops.sleep(20 * time.Millisecond)
+	ops.sleep(context.Background(), 20*time.Millisecond)
 	return nil
 }
 

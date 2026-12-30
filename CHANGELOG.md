@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Count voice and silence thresholds in samples, commit each finished phrase immediately and drain ordered input before starting a new recording. Track window outcomes and report incomplete sessions.
 - Switched local dictation to TinyASR with offline language detection for English, Russian and Ukrainian. Source builds now require stable Rust with Cargo (2024 edition). Run `make deps` and `make build` after updating.
 - Made whisper.cpp optional. Use `make WITH_WHISPER=1 deps build` and `--asr-provider whisper` to retain it. See [configuration migration](USAGE.md#upgrading-from-whisper) for the legacy `local` provider.
 - Go analysis targets now pass `BUILD_TAGS` through to `go test`, `go vet`, `staticcheck`, and `govulncheck`.
