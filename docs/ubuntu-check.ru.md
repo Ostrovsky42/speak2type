@@ -10,7 +10,7 @@
 4. Установи недостающие зависимости. Сам скрипт запускай без sudo.
 
 ```sh
-sudo apt install python3-tk xclip
+sudo apt install python3-tk xclip x11-utils
 ```
 
 ## Запуск готового комплекта

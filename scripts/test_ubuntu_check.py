@@ -72,6 +72,19 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(result["result"], "INCOMPLETE")
         self.assertIn("sparse_dictation", result["issues"])
 
+    def test_manual_refocus_is_not_a_switch_success(self):
+        self.events.insert(1, dict(kind="focus", ms=1000, editor="B"))
+        self.events.insert(2, dict(kind="focus", ms=2000, editor="A"))
+        self.assertIn("switch_not_observed", self.result("switch")["issues"])
+
+    def test_late_copy_does_not_exercise_delayed_restore(self):
+        self.events.insert(6, dict(kind="replacement", ms=4201))
+        self.assertIn("copy_outside_restore_delay", self.result("clipboard")["issues"])
+
+    def test_duplicate_injection_start_is_reported(self):
+        self.events.insert(3, dict(self.events[2]))
+        self.assertIn("injection_accounting", self.result()["issues"])
+
     def test_archive_does_not_include_arbitrary_data(self):
         secret = "hidden-test-string"
         event = lab.clean_event(dict(message=secret, hint=secret, focus_window=secret,

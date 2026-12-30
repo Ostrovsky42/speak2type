@@ -40,7 +40,7 @@ xdotool get_desktop >/dev/null
 
 # Take a single utterance after the two long pauses in the pinned RU fixture.
 # Keep it short enough that Stop comes before Silero's trailing-silence gate.
-/usr/bin/python3 - "$tmp/phrase.wav" <<'PY'
+/usr/bin/python3 - "$tmp/phrase.wav" "$tmp/long.wav" <<'PY'
 import sys
 import wave
 
@@ -48,7 +48,12 @@ with wave.open("testdata/tinyasr/ru.wav", "rb") as src, wave.open(sys.argv[1], "
     dst.setparams(src.getparams())
     frames = round(2.2 * src.getframerate())
     src.setpos(src.getnframes() - frames)
-    dst.writeframes(src.readframes(frames))
+    phrase = src.readframes(frames)
+    dst.writeframes(phrase)
+    gap = bytes(src.getframerate() * src.getnchannels() * src.getsampwidth())
+    with wave.open(sys.argv[2], "wb") as long_clip:
+        long_clip.setparams(src.getparams())
+        long_clip.writeframes((phrase + gap) * 20)
 PY
 
 cd dist
@@ -68,9 +73,15 @@ a=$(timeout 10s xdotool search --sync --onlyvisible --name '^Speak2Type Lab A$')
 xdotool windowactivate --sync "$a"
 sleep 0.25
 xdotool key Return
-for stage in short switch clipboard; do
+for stage in short switch clipboard long; do
     expect "READY $stage"
-    xdotool windowactivate --sync "$a"
+    target=$a
+    wav=$tmp/phrase.wav
+    if [[ $stage == long ]]; then
+        target=$b
+        wav=$tmp/long.wav
+    fi
+    xdotool windowactivate --sync "$target"
     sleep 0.5
     xdotool key F8
     expect "RECORDING $stage"
@@ -81,14 +92,13 @@ for stage in short switch clipboard; do
         [[ $(xdotool getactivewindow) == "$b" ]]
     fi
     sleep 0.25
-    paplay --device=s2t_ci --latency-msec=80 "$tmp/phrase.wav"
+    paplay --device=s2t_ci --latency-msec=80 "$wav"
     sleep 0.15
     xdotool key F8
     expect "RESULT $stage PASS"
     echo "F8 + Pulse monitor + TinyASR + Tk: $stage PASS"
 done
-kill -INT "$lab"
-wait "$lab" || [[ $? == 130 ]]
+wait "$lab"
 lab=
 shopt -s nullglob
 reports=(speak2type-report-*.zip)
@@ -102,3 +112,17 @@ with zipfile.ZipFile(sys.argv[1]) as report:
     if not report.namelist() or report.testzip() is not None:
         sys.exit("Empty or corrupt report")
 PY
+
+/usr/bin/python3 - "$tmp/report.zip" <<'CHECK'
+import json
+import sys
+import zipfile
+
+with zipfile.ZipFile(sys.argv[1]) as archive:
+    assert sorted(archive.namelist()) == ["events.json", "results.json", "samples.json", "summary.json"]
+    assert json.loads(archive.read("summary.json"))["result"] == "PASS"
+    result = json.loads(archive.read("results.json"))[-1]
+    print("Sustained test", result)
+    assert result["stage"] == "long" and result["fragments"] >= 18
+    assert result["lost_samples"] == 0 and result["editor_bytes"]["A"] == 0
+CHECK

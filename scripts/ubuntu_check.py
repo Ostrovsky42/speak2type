@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import platform
+import re
 import secrets
 import shutil
 import signal
@@ -209,6 +210,25 @@ def connect_owned(pid):
         return None
 
 
+def identify_editor(window):
+    # Tk's X11 wrapper can lack _NET_WM_PID. RobotGo uses that property
+    # both to read a title and to request focus. Touch only our own wrapper.
+    win = window.winfo_toplevel()
+    win.update_idletasks()
+    env = dict(os.environ, LC_ALL="C")
+    try:
+        tree = subprocess.check_output(["xwininfo", "-id", hex(win.winfo_id()), "-tree"],
+                                       env=env, stderr=subprocess.DEVNULL, timeout=3).decode("ascii", "replace")
+        parent = re.search(r'Parent window id: (0x[0-9a-fA-F]+) "([^"]+)"', tree)
+        if not parent or parent[2] != win.title():
+            raise StopCheck("editor_identity")
+        subprocess.run(["xprop", "-id", parent[1], "-f", "_NET_WM_PID", "32c",
+                        "-set", "_NET_WM_PID", str(os.getpid())],
+                       env=env, stderr=subprocess.DEVNULL, timeout=3, check=True)
+    except (OSError, subprocess.SubprocessError):
+        raise StopCheck("editor_identity") from None
+
+
 class Lab:
     def __init__(self, tk, root, options, paths, private, report):
         self.tk, self.root, self.opts = tk, root, options
@@ -291,6 +311,9 @@ class Lab:
         self.start_button.destroy()
         self.phase = "loading"
         self.live.set("Загрузка модели и подключение к микрофону…")
+        if not self.mic:
+            for editor in self.editors.values():
+                identify_editor(editor)
         self.child = start_service(*self.paths, self.private, self.mic, self.opts.lang)
         self.deadline = self.now() + 30000
         return "break"
@@ -397,6 +420,10 @@ class Lab:
         self.status = dict(dict.fromkeys(COUNTERS, 0), **state, state=data["state"])
         if data["state"] == "listening" and not self.mic:
             if not self.stage or data.get("focus_window") != TITLES[self.target]:
+                title = data.get("focus_window", "")
+                self.report["summary"]["target_check"] = (
+                    "other_editor" if title in TITLES.values() else
+                    "missing_identity" if title == "is_valid failed." or title.startswith("PID:") else "unknown")
                 raise StopCheck("unexpected_target")
 
     def event(self, e):
@@ -414,6 +441,7 @@ class Lab:
             self.phase = "recording"
             self.session = e["session_id"]
             self.begin = e["ms"]
+            self.notified = False
             self.deadline = self.begin + (self.opts.minutes * 60000 + 60000 if self.stage == "long" else 90000)
             self.help.set(("Сейчас щёлкни в B. Говори только после переключения. "
                            "Программа сама вернёт фокус в A.\n\n" if self.stage == "switch" else "")
@@ -466,7 +494,8 @@ class Lab:
         emit("RESULT", self.stage, result["result"], *result["issues"])
         self.history.set("   ".join(NAMES[r["stage"]] + " " + r["result"] for r in self.report["results"]))
         self.phase = "pause"
-        self.live.set("Готово. Проверь текст. Следующий шаг через 4 секунды.")
+        following = "Следующий шаг" if self.plan else "Сохранение отчёта"
+        self.live.set(result["result"] + ". " + following + " через 4 секунды.")
         self.advance = self.now() + 4000
 
     def refresh(self):
@@ -474,6 +503,9 @@ class Lab:
         left = self.opts.minutes * 60 - elapsed
         action = "Закончив фразу, нажми F8."
         if self.stage == "long":
+            if left <= 0 and not self.notified:
+                self.notified = True
+                self.root.bell()
             action = f"Осталось {left//60}:{left%60:02d}. Продолжай говорить." if left > 0 else "Время вышло. Нажми F8."
         frames = self.stats.get("frames", 0)
         self.live.set(f"Запись {elapsed//60}:{elapsed%60:02d}  ·  аудио {frames / 16000:.1f} с"
@@ -546,6 +578,8 @@ ADVICE = {
     "non_executable": "В папке комплекта выполни chmod u+x ./speak2type и повтори запуск.",
     "missing_models": "В папке models нужны модели из этого же комплекта.",
     "need_tk": "Установи python3-tk и запусти через /usr/bin/python3.",
+    "editor_identity": "Не удалось подтвердить принадлежность тестовых окон. Проверь x11-utils.",
+    "need_xutils": "Установи x11-utils или используй --mic-only.",
     "need_xclip": "Установи xclip или добавь --mic-only для проверки без вставки.",
     "need_display": "Запусти в графическом сеансе Ubuntu. Для Wayland нужен XWayland для Tk.",
     "already_running": "Закрой Speak2Type и трей, затем повтори запуск. Активный процесс оставлен как есть.",
@@ -574,6 +608,8 @@ def run(opts, report):
     models = ("en-ru-uk.tzf", "silero_vad.onnx", "tinylid.bin")
     if not all((base / "models" / name).is_file() for name in models):
         raise StopCheck("missing_models")
+    if not opts.mic_only and not all(shutil.which(cmd) for cmd in ("xwininfo", "xprop")):
+        raise StopCheck("need_xutils")
     if not opts.mic_only and not shutil.which("xclip"):
         raise StopCheck("need_xclip")
     try:
@@ -640,7 +676,7 @@ def main():
               and len(report["results"]) == (2 if opts.mic_only else 4)
               and all(r["result"] == "PASS" for r in report["results"]))
     summary["result"] = ("MIC_ONLY" if opts.mic_only else "PASS") if passed else "CHECK"
-    emit("Итог:", summary["result"], reason, ADVICE.get(reason, ""))
+    emit("Итог:", summary["result"], reason, summary.get("target_check", ""), ADVICE.get(reason, ""))
     emit("Архив для анализа:", write_report(report, opts.output).resolve())
     if reason == "interrupted":
         return 130
