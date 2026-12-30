@@ -12,7 +12,7 @@ type darwinInput struct{}
 
 type darwinClipboard struct{}
 
-func newPlatformInput(_ bool) (platformInput, error) {
+func newPlatformInput(_ bool) (*darwinInput, error) {
 	if err := requireCommand("osascript"); err != nil {
 		return nil, fmt.Errorf("macOS input requires osascript: %w", err)
 	}
@@ -22,13 +22,13 @@ func newPlatformInput(_ bool) (platformInput, error) {
 	return &darwinInput{}, nil
 }
 
-func newPlatformClipboard(_ bool) (platformClipboard, error) {
+func newPlatformClipboard(_ bool) (*darwinClipboard, error) {
 	for _, command := range []string{"pbcopy", "pbpaste"} {
 		if err := requireCommand(command); err != nil {
 			return nil, fmt.Errorf("macOS clipboard requires %s: %w", command, err)
 		}
 	}
-	return darwinClipboard{}, nil
+	return &darwinClipboard{}, nil
 }
 
 func (d *darwinInput) TypeText(text string, _ time.Duration) error {

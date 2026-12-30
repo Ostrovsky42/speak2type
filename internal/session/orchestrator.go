@@ -342,7 +342,7 @@ func (o *Orchestrator) loop() {
 				fmt.Printf(" [Orch] ASR returned empty text (lang=%s)\n", res.Language)
 			} else {
 				fmt.Printf(" [Orch] ASR raw: %q\n", res.Text)
-				committed, tentative := o.deps.Merger.Process(res.Text)
+				committed, tentative := o.deps.Merger.ProcessFinalWindow(res.Text)
 
 				if committed != "" {
 					o.addCommittedLen(len(committed))

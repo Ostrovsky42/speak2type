@@ -6,7 +6,7 @@ import (
 )
 
 // MergerService manages the stability of streaming text.
-// It receives overlapping windows of "tentative" text and produces a stream of "committed" text.
+// Use Process for rolling hypotheses or ProcessFinalWindow for disjoint audio.
 type MergerService struct {
 	mu sync.Mutex
 
@@ -45,7 +45,24 @@ func NewMergerService(config Config) *MergerService {
 	}
 }
 
-// Process receives a new chunk of text (window) from the ASR.
+// ProcessFinalWindow queues one completed utterance and commits the previous
+// one. Disjoint windows can legitimately repeat words or entire sentences.
+func (m *MergerService) ProcessFinalWindow(text string) (string, string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return "", m.formatTokens(m.tentativeText)
+	}
+	committed := m.flushLocked()
+	// Keep the window intact, including internal whitespace and line breaks.
+	m.tentativeText = append(m.tentativeText, text)
+	m.stability = append(m.stability, 0)
+	return committed, text
+}
+
+// Process receives a rolling hypothesis overlapping the preceding audio.
 // It merges it with the existing tentative buffer and commits words that have become stable.
 //
 // Returns:
@@ -132,7 +149,10 @@ func (m *MergerService) Process(text string) (string, string) {
 func (m *MergerService) Flush() string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.flushLocked()
+}
 
+func (m *MergerService) flushLocked() string {
 	if len(m.tentativeText) == 0 {
 		return ""
 	}

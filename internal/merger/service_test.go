@@ -2,6 +2,50 @@ package merger
 
 import "testing"
 
+func TestProcessFinalWindowPreservesIndependentSpeech(t *testing.T) {
+	for _, tc := range []struct{ name, first, second string }{
+		{"repetition", "Да.", "Да."},
+		{"shared prefix", "Я проверил отчёт.", "Я отправил письмо."},
+		{"shared boundary", "один два", "два три"},
+		{"formatting", "Абзац.\n\nНовый текст.", "Далі  буде."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := NewMergerService(DefaultConfig())
+			if committed, pending := svc.ProcessFinalWindow(tc.first); committed != "" || pending != tc.first {
+				t.Fatalf("first window = (%q, %q)", committed, pending)
+			}
+			if committed, pending := svc.ProcessFinalWindow(tc.second); committed != tc.first || pending != tc.second {
+				t.Fatalf("second window = (%q, %q)", committed, pending)
+			}
+			if got := svc.Flush(); got != tc.second {
+				t.Fatalf("Flush() = %q, want %q", got, tc.second)
+			}
+			if got := svc.Flush(); got != "" {
+				t.Fatalf("duplicate flush: %q", got)
+			}
+			if got, want := svc.GetCommitted(), tc.first+" "+tc.second; got != want {
+				t.Fatalf("GetCommitted() = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestProcessFinalWindowSilenceAndReset(t *testing.T) {
+	svc := NewMergerService(DefaultConfig())
+	svc.ProcessFinalWindow("Первая.")
+	svc.ProcessFinalWindow("Вторая.")
+	if committed, pending := svc.ProcessFinalWindow("  "); committed != "" || pending != "Вторая." {
+		t.Fatalf("silence changed pending window: (%q, %q)", committed, pending)
+	}
+	svc.Reset()
+	if got := svc.GetCommitted(); got != "" {
+		t.Fatalf("previous session retained: %q", got)
+	}
+	if committed, pending := svc.ProcessFinalWindow("Новая."); committed != "" || pending != "Новая." {
+		t.Fatalf("first window after reset = (%q, %q)", committed, pending)
+	}
+}
+
 func TestMergerProcessAndFlush(t *testing.T) {
 	svc := NewMergerService(DefaultConfig())
 
